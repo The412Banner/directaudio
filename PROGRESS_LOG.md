@@ -26,6 +26,12 @@
   v1.4.0 release zips: 6 aarch64-unix .so byte-identical; all 12 PE files identical in every section except the build
   timestamp (file header + one 4-byte copy in .rdata); the 6 i386 PEs carry the added .rsrc (FileVersion 1.4.0.5).
   The pinning works. VirusTotal of the 6 new i386 files running.
+- VirusTotal of the 6 CI i386 files (20:04 EST): Wine 10 sdk28/sdk35 = 2 (Symantec ML + TrendMicro-HouseCall
+  Trojan.Win32.VSX.PE04CAN), the 4 Wine 11 = 1 (Symantec). Across all scans: Cynet flags every unlabelled Wine 10 i386
+  build (3/3, incl. a fresh rescan 19:19 EST) and none of the labelled ones (4/4) -> cleared. TrendMicro-HouseCall is
+  inconsistent (labelled: 2 clean, 2 flagged; unlabelled rescan: timeout) -> not cleared. Symantec flags every i386
+  build, labelled or not, incl. Wine's own winepulse.drv -> only a vendor false-positive report can clear it.
+  Net: Wine 10 i386 3 -> 2, Wine 11 unchanged at 1. Merge / release = user word.
 
 ## 2026-10-08 — linux-v1.1.0: `module-directaudio-native-sink`, DirectAudio for the Steam client itself
 
