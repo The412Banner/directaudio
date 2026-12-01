@@ -22,6 +22,10 @@
   the i386 .rsrc), VirusTotal the new i386 files. Merge / directaudio-v1.4.1 release / Bannerlator bundle bump
   (assets + known-builds.txt) = user word.
 - Resume: clone /root/src/directaudio (Elite), branch fix/pe-version-label.
+- CI ci.yml run 46548697111 (headSha 8771c39e asserted) GREEN 6/6 (release job skipped: no tag). Compared with the
+  v1.4.0 release zips: 6 aarch64-unix .so byte-identical; all 12 PE files identical in every section except the build
+  timestamp (file header + one 4-byte copy in .rdata); the 6 i386 PEs carry the added .rsrc (FileVersion 1.4.0.5).
+  The pinning works. VirusTotal of the 6 new i386 files running.
 
 ## 2026-10-08 — linux-v1.1.0: `module-directaudio-native-sink`, DirectAudio for the Steam client itself
 
