@@ -19,7 +19,7 @@ DirectAudio game → winedirectaudio.drv → in-process mixer ──────
 
 ## Status
 
-Device-proven, shipping. Current release **v1.4.0** — built for **three Wine audio interfaces** (Wine 10, Wine 11, and Wine 11 with the *system-thread* mmdevapi that Proton-CachyOS carries; see [Compatibility](#compatibility)) — plus a separate **relay build for the Linux Steam client** (`directaudio-linux-v1.1.0`, see [below](#linux-steam-client--the-relay-build)). Output: 48 kHz · float · stereo.
+Device-proven, shipping. Current release **v1.4.1** (the v1.4.0 driver plus a version resource on the 32-bit PE) — built for **three Wine audio interfaces** (Wine 10, Wine 11, and Wine 11 with the *system-thread* mmdevapi that Proton-CachyOS carries; see [Compatibility](#compatibility)) — plus a separate **relay build for the Linux Steam client** (`directaudio-linux-v1.1.0`, see [below](#linux-steam-client--the-relay-build)). Output: 48 kHz · float · stereo.
 
 ---
 
@@ -149,7 +149,7 @@ The two **Proton-CachyOS** layers (11.0-20260703, 11.0-20261005) carry the `wine
 - **Current stable — DirectAudio v1.3.1:** [`build-bionic-layers-20260830-fontcap`](https://github.com/The412Banner/proton-wine/releases/tag/build-bionic-layers-20260830-fontcap)
 - **Pre-release, DirectAudio v1.3.2** (unified true-SDK28 + 16 KB-aligned rebuild — CI-green and binary-verified, **not** device-boot-proven): [`build-bionic-layers-20260901-sdk28-16kb-da132`](https://github.com/The412Banner/proton-wine/releases/tag/build-bionic-layers-20260901-sdk28-16kb-da132)
 
-Standalone **complete-driver zips** (three ABIs × both page sizes, each the full 3-file set) are attached to the [`directaudio-v1.4.0`](https://github.com/The412Banner/directaudio/releases/tag/directaudio-v1.4.0) release for manual / hot-swap use.
+Standalone **complete-driver zips** (three ABIs × both page sizes, each the full 3-file set) are attached to the [`directaudio-v1.4.1`](https://github.com/The412Banner/directaudio/releases/tag/directaudio-v1.4.1) release for manual / hot-swap use.
 
 ### Configuration
 
