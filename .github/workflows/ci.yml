@@ -42,10 +42,12 @@ jobs:
           - label: wine11-arm64ec-sdk28    # 4KB-page devices
             abi: wine11
             proton_ref: ge-proton11-bionic
+            proton_sha: 763bbcd55b618ed967b015c919022c82d74c5e88
             page_flag: ""
           - label: wine11-arm64ec-sdk35    # 16KB-page devices
             abi: wine11
             proton_ref: ge-proton11-bionic
+            proton_sha: 763bbcd55b618ed967b015c919022c82d74c5e88
             page_flag: "--enable-16kb-pages"
           # Wine 11 with the SYSTEM-THREAD mmdevapi ABI (upstream Wine's "use a system
           # thread for the driver loops": main_loop_start/stop, no timer_loop slot) as
@@ -55,21 +57,25 @@ jobs:
           - label: wine11-systhread-arm64ec-sdk28    # 4KB-page devices
             abi: wine11
             proton_ref: proton_11.0-cachyos-20261005
+            proton_sha: 1c4a733d08df048b0e2c19b1fd86d039aef965df
             page_flag: ""
             ntsync: "true"   # its ntdll.so links libntsync_android (built below, as the layer does)
           - label: wine11-systhread-arm64ec-sdk35    # 16KB-page devices
             abi: wine11
             proton_ref: proton_11.0-cachyos-20261005
+            proton_sha: 1c4a733d08df048b0e2c19b1fd86d039aef965df
             page_flag: "--enable-16kb-pages"
             ntsync: "true"
           # Wine 10.0 ABI (proton_10.0 — the tree P10-4 shipped from)
           - label: wine10-arm64ec-sdk28    # 4KB-page devices
             abi: wine10
             proton_ref: proton_10.0
+            proton_sha: 2b202af3acd7130d394a264b92b2c03bcf8cc44d
             page_flag: ""
           - label: wine10-arm64ec-sdk35    # 16KB-page devices
             abi: wine10
             proton_ref: proton_10.0
+            proton_sha: 2b202af3acd7130d394a264b92b2c03bcf8cc44d
             page_flag: "--enable-16kb-pages"
     steps:
       - name: Free up disk space
@@ -81,7 +87,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PROTON_REPO }}
-          ref: ${{ matrix.proton_ref }}
+          # exact commit, not the branch head: the branches keep moving (proton_10.0 is 22 commits
+          # past the v1.4.0 build), and a driver rebuild must not pick up unrelated Wine changes.
+          # These are the commits the v1.4.0 release was built from (run 37768572853).
+          ref: ${{ matrix.proton_sha }}
           path: wine
           submodules: recursive   # Wine-10: populates the winedirectaudio.drv submodule (PE side)
 
@@ -89,6 +98,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: driver
+          fetch-depth: 0   # tags, for the version resource
+
+      - name: Check the pinned Wine commit
+        run: test "$(git -C wine rev-parse HEAD)" = "${{ matrix.proton_sha }}"
 
       - name: Overlay driver source into the Wine tree
         run: |
@@ -273,6 +286,26 @@ jobs:
           "$STRIP" --strip-all "$OUT/aarch64-windows/winedirectaudio.drv" 2>/dev/null || true
           "$STRIP" --strip-all "$OUT/i386-windows/winedirectaudio.drv"    2>/dev/null || true
           "$STRIP" --strip-all "$OUT/aarch64-unix/winedirectaudio.so"     2>/dev/null || true
+          # Version resource on the 32-bit PE. Windows scanners flag unlabelled 32-bit Wine audio
+          # drivers (Wine's own winepulse.drv gets the same Cynet/TrendMicro hits); with the label
+          # those two stop. Appended after linking: code and data sections stay byte-identical.
+          DESC=$(git -C "$GITHUB_WORKSPACE/driver" describe --tags --match 'directaudio-v*')
+          V=${DESC#directaudio-v}
+          case "$V" in
+            *-*-g*) BASE=${V%%-*}; N=${V#*-}; N=${N%%-*}; V="$BASE.$N" ;;
+            *) V="$V.0" ;;
+          esac
+          echo "$V" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+          sed -e "s/@VERSION_DOTS@/$V/g" -e "s/@VERSION_COMMAS@/$(echo "$V" | tr . ,)/g" \
+            "$GITHUB_WORKSPACE/driver/tools/pe-version/winedirectaudio.rc.in" > "$RUNNER_TEMP/da.rc"
+          "$HOME/toolchains/llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64/bin/i686-w64-mingw32-windres" \
+            "$RUNNER_TEMP/da.rc" -O res -o "$RUNNER_TEMP/da.res"
+          python3 "$GITHUB_WORKSPACE/driver/tools/pe-version/add_versioninfo.py" \
+            "$OUT/i386-windows/winedirectaudio.drv" "$RUNNER_TEMP/da.res" "$RUNNER_TEMP/da-i386.drv"
+          mv "$RUNNER_TEMP/da-i386.drv" "$OUT/i386-windows/winedirectaudio.drv"
+          python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); sys.exit(0 if "VS_VERSION_INFO".encode("utf-16-le") in d else 1)' \
+            "$OUT/i386-windows/winedirectaudio.drv"
+          echo "i386 PE version resource: $V ($DESC)"
           echo "--- complete artifact set (${{ matrix.label }}) ---"
           find "$OUT" -type f -exec ls -la {} +
           echo "--- file(1) identification ---"
