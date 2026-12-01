@@ -1,5 +1,17 @@
 # DirectAudio — Progress Log / Checkpoint
 
+## 2026-11-30 — v1.4.1 RELEASED (Latest): version resource on the i386 driver, builds pinned
+
+- User 2026-11-30 ~20:1x EST: "2" (merge, release, update Bannerlator). Merged fix/pe-version-label into main by
+  fast-forward (backup refs/backup/20261130/main-before-pe-version-label = 52aedbf; diff vs the tested CI build
+  8771c39e = PROGRESS_LOG + README only). Release commit 8c55b13 (README -> v1.4.1).
+- Tag directaudio-v1.4.1 (annotated bacb9a5) -> 8c55b13. ci.yml run 46551630580 GREEN (6 builds + release), published
+  20:18:29 EST, not draft / not prerelease, now Latest (was directaudio-linux-v1.1.0; DroidDeck pins its tag + sha256,
+  Bannerlator bundles files, nothing reads Latest). Title + notes set by hand (what changed, why, what was tested).
+- Verified the 6 zips: 18 files; 6 unixlibs byte-identical to v1.4.0; 12 PE files identical to v1.4.0 except the
+  build timestamp; the 6 i386 PEs carry FileVersion 1.4.1.0.
+- Next: Bannerlator bundle bump (fix/av-false-positives).
+
 ## 2026-11-30 — fix/pe-version-label: version resource on the i386 driver, Wine trees pinned (branch, CI pending, NOT device-tested)
 
 - Why: Bannerlator VirusTotal work (user 2026-11-30 "do 1, clean up the audio drivers"). Per-file scan of the
