@@ -36,6 +36,10 @@
   swap test on the Elite (Bannerlator 3.2.2 pubg flavor, Container-1, Proton 11.0-14.1 v19): the layer's i386 driver
   replaced by the CI wine11-sdk28 labelled build (sha256 1df21918..., FileVersion 1.4.0.5); a 32-bit test program plays
   a 2 s tone through winmm and records whether winedirectaudio.drv is loaded and its FileVersion.
+  RESULT 20:12 EST: PASSED. result.txt: bits 32, waveOutOpen/prepare/write 0, played yes in 2011 ms,
+  winedirectaudio.drv loaded (C:\windows\system32), FileVersion 1.4.0.5; logcat DirectAudio "open: buffer 576 frames
+  (12 ms) burst 144 ... perf 12 sharing req=1 got=1"; no FATAL; wine_debug.log no audio errors. Original driver
+  restored (c94cdad1), test files removed, Bannerlator stopped. DEVICE-PROVEN (Elite, Wine 11 i386).
 
 ## 2026-10-08 — linux-v1.1.0: `module-directaudio-native-sink`, DirectAudio for the Steam client itself
 
