@@ -32,6 +32,10 @@
   inconsistent (labelled: 2 clean, 2 flagged; unlabelled rescan: timeout) -> not cleared. Symantec flags every i386
   build, labelled or not, incl. Wine's own winepulse.drv -> only a vendor false-positive report can clear it.
   Net: Wine 10 i386 3 -> 2, Wine 11 unchanged at 1. Merge / release = user word.
+- User 2026-11-30 ~20:1x EST: "2" = merge, release directaudio-v1.4.1, update Bannerlator. Before the merge: device
+  swap test on the Elite (Bannerlator 3.2.2 pubg flavor, Container-1, Proton 11.0-14.1 v19): the layer's i386 driver
+  replaced by the CI wine11-sdk28 labelled build (sha256 1df21918..., FileVersion 1.4.0.5); a 32-bit test program plays
+  a 2 s tone through winmm and records whether winedirectaudio.drv is loaded and its FileVersion.
 
 ## 2026-10-08 — linux-v1.1.0: `module-directaudio-native-sink`, DirectAudio for the Steam client itself
 
