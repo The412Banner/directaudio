@@ -1,5 +1,28 @@
 # DirectAudio — Progress Log / Checkpoint
 
+## 2026-11-30 — fix/pe-version-label: version resource on the i386 driver, Wine trees pinned (branch, CI pending, NOT device-tested)
+
+- Why: Bannerlator VirusTotal work (user 2026-11-30 "do 1, clean up the audio drivers"). Per-file scan of the
+  Bannerlator 3.3.0-line APK: all 7 bundled i386 winedirectaudio.drv flagged by Symantec ML.Attribute.HighConfidence;
+  the two Wine 10 i386 builds also by Cynet "Malicious (score 100)" + TrendMicro-HouseCall Trojan.Win32.VSX.PE04CAN.
+  The aarch64 (ARM64X) drivers: 0.
+- Evidence (VirusTotal, 19:1x EST): the same 7 i386 files with a VERSIONINFO appended (code + data sections
+  byte-identical) = Symantec only (Wine 10: 3 -> 1). Wine's own i386 winepulse.drv from the Proton 10.0-4 v19 layer
+  (unlabelled, scanned the same evening) = the same 3 (Cynet, Symantec, TrendMicro-HouseCall); winealsa.drv = 6.
+  So these hits are about unlabelled 32-bit Wine audio drivers in general, not DirectAudio's code. Symantec stays
+  (false-positive report to Symantec is the only route).
+- Built fc4ee50: ci.yml pins each leg to the proton-wine commit the v1.4.0 release was built from (run
+  37768572853: proton_10.0 2b202af3, ge-proton11-bionic 763bbcd5, proton_11.0-cachyos-20261005 1c4a733d; proton_10.0
+  has moved 22 commits since) and checks it; after the strip, the i386 PE gets the resource
+  (tools/pe-version/winedirectaudio.rc.in + add_versioninfo.py copied from Bannerlator; version from git describe:
+  directaudio-v1.4.1 -> 1.4.1.0, untagged -> 1.4.0.<n>). The aarch64 PE and the unixlib are untouched. linux.yml
+  (directaudio-linux-* sets) not changed.
+- Driver source is unchanged since v1.4.0 (directaudio.c, Makefile.in, headers: 0 diff).
+- Next: dispatch ci.yml on the branch, compare every artifact with the v1.4.0 release zips (expect identical except
+  the i386 .rsrc), VirusTotal the new i386 files. Merge / directaudio-v1.4.1 release / Bannerlator bundle bump
+  (assets + known-builds.txt) = user word.
+- Resume: clone /root/src/directaudio (Elite), branch fix/pe-version-label.
+
 ## 2026-10-08 — linux-v1.1.0: `module-directaudio-native-sink`, DirectAudio for the Steam client itself
 
 The relay build gave games DirectAudio; the Steam client's own sound still went PulseAudio →
