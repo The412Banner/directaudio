@@ -1,6 +1,6 @@
 # DirectAudio — Progress Log / Checkpoint
 
-## 2026-12-06 — DroidDeck fixes brought home + docs refresh (feat/bring-home-dd-fixes, CI green, NOT device-tested)
+## 2026-12-06 — DroidDeck fixes brought home + docs refresh (feat/bring-home-dd-fixes, CI green, device-tested on the Pocket FIT)
 
 - Why: user 2026-12-06 ~17:00 EST, "start" on items 1+2 of the DirectAudio audit: (1) the README was out of date
   (Wine 10/11 only, v14 layer list, "a single device"); (2) the DroidDeck team had improved its own copies of the
@@ -50,9 +50,19 @@
   shortcut removed, 0 FATAL/ANR.
 - NEXT: real playback through the native sink without a game: pactl.py "play" (440 Hz float tone via pa_stream,
   suspend at 5 s, resume at 8 s) into Bannerlator's PulseAudio 13 binaries run privately (as in the pre-test).
-- Next: device test
-  (swap the new native sink / relay into DroidDeck's PulseAudio on a device) and merge = user word.
-  directaudio-linux release = user word.
+- 17:30 EST PLAYBACK TEST PASSED (da-test/playtest.sh, Bannerlator's PulseAudio 13 binaries run privately, native
+  sink as the only sink): 14 s 440 Hz float tone via pa_stream with suspend at 5 s / resume at 8 s -> sink RUNNING
+  while playing, SUSPENDED in between, "suspended; output stopped" / "resumed", 11.2 s of audio written in 14 s,
+  after 10 s: ring underruns 0, stream xruns 0. AudioFlinger: the sink's AAudio track (fast, float, 48 kHz, 576
+  frames) Active=yes state A while playing, Active=no state S while suspended, no other active track = the wake
+  lock can drop (#1220 proven at Android level).
+- 17:30 EST RELAY --mic-control TEST PASSED (da-test/mictest.sh, relay run as root, fifo reader): control 1 = 289920
+  bytes/3 s (48 kHz mono s16), 0 = 0 bytes + "mic stop (session toggle)", 1 again = 289920, file removed = 0,
+  without --mic-control = 289920 (unchanged behaviour). Logcat 0 crashes in the test window (3 hits were xsu
+  echoing my own grep).
+- Not tested: #2396 host restart (needs a stream whose callback never comes back); #1094 only seen as the
+  reported latency (24 ms = ring target + device buffer), no Steam client A/B.
+- User 2026-12-06 ~17:15 EST: "do all 3" = test, merge, release directaudio-linux-v1.2.0.
 - Found, not done (other repos): proton-wine layer branches still pin v1.3.2 (bump = layer rebuild + release).
 - Resume: clone /root/src/directaudio (Pocket FIT), branch feat/bring-home-dd-fixes.
 
