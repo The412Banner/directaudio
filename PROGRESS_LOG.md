@@ -1,5 +1,35 @@
 # DirectAudio — Progress Log / Checkpoint
 
+## 2026-12-06 — DroidDeck fixes brought home + docs refresh (feat/bring-home-dd-fixes, CI pending, NOT device-tested)
+
+- Why: user 2026-12-06 ~17:00 EST, "start" on items 1+2 of the DirectAudio audit: (1) the README was out of date
+  (Wine 10/11 only, v14 layer list, "a single device"); (2) the DroidDeck team had improved its own copies of the
+  native sink and the relay helper (Droid-Deck/DroidDeck tools/directaudio, vendored from 52aedbf), and those fixes
+  never came back here.
+- Licence check: every DroidDeck file involved carries SPDX LGPL-2.1-or-later (the sink directory has its own
+  LGPL COPYING; tools/aaudio-sink/android-volume.h too), so they fit this LGPL-2.1 repo. Credit in each commit,
+  README, INSTALL.md and AUTHORS.
+- Built on feat/bring-home-dd-fixes (off main d74ea90), one commit per change:
+  df9c092 native sink reports its real buffer (#1094, Max/maxjivi05);
+  f776b49 stops output while suspended so the device can sleep (#1220, Kurt Himebauch/xXJSONDeruloXx);
+  4f539e1 optional control_dir= Android volume bridge + pulse/android-volume.h (#1621/#1704, Kurt; header taken at
+  3fd96621, before DroidDeck stripped its comments);
+  d633701 exit the audio host after 3 stalled recoveries (#2396, Max; applied to the commented source, no fuzz);
+  e3f271c relay --mic-control <file> (#1506, Kurt; DroidDeck's microphone-toggle.patch applied cleanly);
+  d1a31cc docs (README, INSTALL.md, AUTHORS).
+- Proof so far: with comments removed, pulse/module-directaudio-native-sink.c == DroidDeck main's copy except the
+  include path; pulse/android-volume.h code == DroidDeck's; the relay == this repo's 52aedbf relay + DroidDeck's
+  patch (relay/pulse/proto unchanged here since 52aedbf). Game driver (directaudio.c) NOT touched.
+- Wine 12 facts used in the README: proton-wine wine-12-rc1 dlls/mmdevapi/unixlib.h sha256 0de9fde4 == CachyOS
+  (proton_11.0-cachyos-20261005); 14.1 = fdbed263 (wine11); wine-12-rc1 pins this repo at 8c55b13 (v1.4.1) with
+  WINE_MMDEVAPI_SYSTEM_THREADS. v19 layer branches pin 21010855 (v1.3.2, Wine 11) / 6f95a98 (Wine-10 port of
+  v1.3.2); the layer workflow checks out submodules recursive, so v19 layers carry v1.3.2.
+- Next: push, dispatch linux.yml (relay + sinks + Linux driver sets), assert headSha, read the logs. Device test
+  (swap the new native sink / relay into DroidDeck's PulseAudio on a device) and merge = user word.
+  directaudio-linux release = user word.
+- Found, not done (other repos): proton-wine layer branches still pin v1.3.2 (bump = layer rebuild + release).
+- Resume: clone /root/src/directaudio (Pocket FIT), branch feat/bring-home-dd-fixes.
+
 ## 2026-11-30 — v1.4.1 RELEASED (Latest): version resource on the i386 driver, builds pinned
 
 - User 2026-11-30 ~20:1x EST: "2" (merge, release, update Bannerlator). Merged fix/pe-version-label into main by
