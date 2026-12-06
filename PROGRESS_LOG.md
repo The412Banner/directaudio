@@ -30,6 +30,18 @@
   checked: native sink has control_dir / volume.state / "restarting the audio host" / suspend + resume lines, relay
   has --mic-control / "mic enabled=%d" / "session toggle"; version.txt source 63f5159c, protocol v1; relay ==
   libdirectaudiorelay.so. sha256 native sink 7e9f2a90..., relay d3d1c6a7....
+- 17:19 EST PRE-TEST PASSED on the Pocket FIT (no game; /sdcard/Download/da-test/pretest.sh): Bannerlator's own
+  PulseAudio 13 daemon (com.tencent.ig files/pulseaudio, run as root in a temp dir) + the CI-built native sink
+  (sha256 7e9f2a90..., == artifact) loaded by a ctypes libpulse client (da-test/pactl.py). Results: module loads;
+  AAudio stream opens (12 ms buffer, 4 ms burst, low-latency, SCHED_RR); control_dir: volume.state "10 15 0" ->
+  sink volume 43690 (10/15), 16 steps; client volume 0.5 -> volume.request "8"; host "12 15 0" -> 52428; client
+  mute -> mute.request "1"; suspend -> state SUSPENDED + log "suspended; output stopped"; resume -> "resumed";
+  10 s stats 0 ring underruns, 0 xruns; unload clean. (Bannerlator's bundled module-null-sink fails to load:
+  needs libpulse.so.0 - unrelated.)
+- NEXT (17:2x EST): game test in Bannerlator: da-test/sinktest.sh (DiRT Showdown benchmark, Container-1 audio
+  set to PulseAudio for the run, native sink loaded into Bannerlator's live daemon, game stream moved onto it,
+  volume/mute/suspend/resume, then everything restored: .container from backup, module file + test dir removed).
+  Then relay --mic-control test standalone.
 - Next: device test
   (swap the new native sink / relay into DroidDeck's PulseAudio on a device) and merge = user word.
   directaudio-linux release = user word.
