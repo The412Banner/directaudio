@@ -1,6 +1,6 @@
 # DirectAudio — Progress Log / Checkpoint
 
-## 2026-12-06 — DroidDeck fixes brought home + docs refresh (feat/bring-home-dd-fixes, CI pending, NOT device-tested)
+## 2026-12-06 — DroidDeck fixes brought home + docs refresh (feat/bring-home-dd-fixes, CI green, NOT device-tested)
 
 - Why: user 2026-12-06 ~17:00 EST, "start" on items 1+2 of the DirectAudio audit: (1) the README was out of date
   (Wine 10/11 only, v14 layer list, "a single device"); (2) the DroidDeck team had improved its own copies of the
@@ -24,7 +24,13 @@
   (proton_11.0-cachyos-20261005); 14.1 = fdbed263 (wine11); wine-12-rc1 pins this repo at 8c55b13 (v1.4.1) with
   WINE_MMDEVAPI_SYSTEM_THREADS. v19 layer branches pin 21010855 (v1.3.2, Wine 11) / 6f95a98 (Wine-10 port of
   v1.3.2); the layer workflow checks out submodules recursive, so v19 layers carry v1.3.2.
-- Next: push, dispatch linux.yml (relay + sinks + Linux driver sets), assert headSha, read the logs. Device test
+- CI linux.yml run 47708203848 (workflow_dispatch, headSha 63f5159c asserted) GREEN: relay, sink, unixlib
+  linux-wine11, unixlib linux-wine11-systhread = success, release skipped (no tag). Sink log: only warnings are the
+  2 known PulseAudio atomic.h int-conversion lines (build.sh documents them), none from the new code. Artifacts
+  checked: native sink has control_dir / volume.state / "restarting the audio host" / suspend + resume lines, relay
+  has --mic-control / "mic enabled=%d" / "session toggle"; version.txt source 63f5159c, protocol v1; relay ==
+  libdirectaudiorelay.so. sha256 native sink 7e9f2a90..., relay d3d1c6a7....
+- Next: device test
   (swap the new native sink / relay into DroidDeck's PulseAudio on a device) and merge = user word.
   directaudio-linux release = user word.
 - Found, not done (other repos): proton-wine layer branches still pin v1.3.2 (bump = layer rebuild + release).
