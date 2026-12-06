@@ -42,6 +42,14 @@
   set to PulseAudio for the run, native sink loaded into Bannerlator's live daemon, game stream moved onto it,
   volume/mute/suspend/resume, then everything restored: .container from backup, module file + test dir removed).
   Then relay --mic-control test standalone.
+- 17:20 + 17:24 EST GAME RUNS in Bannerlator (test build 4473012c, Proton 11.0-14.1 v19): Container-1 = DiRT exits
+  at load (C1 has no OpenAL32.dll); Container-3 = DiRT reaches D3D11/DXVK swapchain but sits at 0 fps for 3 min. In
+  BOTH, Wine never connected to Bannerlator's PulseAudio daemon (pulse.log: only the test client) - a Bannerlator
+  PulseAudio-routing question, not this repo. Inside the live daemon the native sink loaded and the volume link,
+  mute, suspend and resume passed again. Containers restored byte-identical (sha checked), module + test dir +
+  shortcut removed, 0 FATAL/ANR.
+- NEXT: real playback through the native sink without a game: pactl.py "play" (440 Hz float tone via pa_stream,
+  suspend at 5 s, resume at 8 s) into Bannerlator's PulseAudio 13 binaries run privately (as in the pre-test).
 - Next: device test
   (swap the new native sink / relay into DroidDeck's PulseAudio on a device) and merge = user word.
   directaudio-linux release = user word.
