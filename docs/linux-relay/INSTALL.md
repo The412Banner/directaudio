@@ -83,7 +83,7 @@ the wrapper before it hands off to Proton.
 ## Running the helper
 
 ```
-directaudio-relay --socket <path> [--log]
+directaudio-relay --socket <path> [--mic-fifo <fifo path>] [--mic-control <file>] [--log]
 ```
 
 - Run it **under the app's uid**, the way the app already runs its PulseAudio
@@ -149,6 +149,21 @@ closes the pipe is waited for again.
 then `mic-fifo: reader connected` when the module loads, then `mic start (mic-fifo
 wants it, N consumer(s))` / `mic stop` as consumers come and go.
 
+## Switching the microphone off during a session (`--mic-control`)
+
+```
+directaudio-relay --socket <path> --mic-control <file>
+```
+
+Optional; without it the mic behaves as above. With it, the helper reads the file
+every 100 ms. A `1` as the first byte means the mic may run; anything else, or no
+file at all, means it is off. Off stops the shared input stream (the OS recording
+indicator goes off) and gives zeros to any game or pipe still reading; switching
+back on restarts it for whoever still wants it. The host app writes the file from
+its own mic switch. The log shows `mic enabled=0` / `mic enabled=1` at start and on
+every change. (From DroidDeck, [#1506](https://github.com/Droid-Deck/DroidDeck/pull/1506)
+by Kurt Himebauch.)
+
 ## Telling the driver where the helper is
 
 ```
@@ -196,7 +211,30 @@ Arguments (all optional): `buffer_ms` (device buffer to start with, default 12, 
 bursts), `max_ms` (growth ceiling, default 100), `ring_ms` (queue kept ahead of the device,
 default 12, never below two bursts), `adaptive=1`, `decay=0` (shrinking the device buffer after a
 quiet spell probes below what works and can click - leave it off for a client that plays menus),
-`limiter=1`, `watchdog=1`, `performance_mode` (0 none, 1 low latency, 2 power saving).
+`limiter=1`, `watchdog=1`, `performance_mode` (0 none, 1 low latency, 2 power saving),
+`control_dir=<dir>` (Android volume link, below; off when not given).
+
+**Android volume link (`control_dir`).** With it, the sink's volume and mute follow Android's
+media volume through three small files the host app keeps in that directory: it writes
+`volume.state` as `<level> <max> <muted>` (for example `9 15 0`), and the sink writes
+`volume.request` (`<level>`) or `mute.request` (`0`/`1`) when a client such as the Steam
+client changes them, for the host to apply to Android. The sink checks `volume.state` every
+100 ms (every 16 ms for a moment after a change, so a held volume key steps smoothly), offers
+`max + 1` volume steps, and leaves its own gain at full because Android applies the media volume
+itself. (From DroidDeck, [#1621](https://github.com/Droid-Deck/DroidDeck/pull/1621) and
+[#1704](https://github.com/Droid-Deck/DroidDeck/pull/1704) by Kurt Himebauch.)
+
+**Sleep.** While PulseAudio has the sink suspended (the host suspends it with its session, or
+`module-suspend-on-idle` does after a quiet spell), the sink
+stops its AAudio stream, which releases Android's audio wake lock so the device can sleep; it
+starts the stream again when playback resumes. (DroidDeck
+[#1220](https://github.com/Droid-Deck/DroidDeck/pull/1220), Kurt Himebauch.)
+
+**A stream that never comes back.** The watchdog reopens a stream whose sound callback stops for
+a second. If three reopens in a row bring no callback (seen after a long device sleep), the sink
+logs `no data callback after 3 stream recoveries; restarting the audio host` and **exits the
+PulseAudio daemon**, so the host app must start the daemon again when it exits unexpectedly.
+(DroidDeck [#2396](https://github.com/Droid-Deck/DroidDeck/pull/2396), Max.)
 
 The module logs what it opened, every buffer change the engine makes, a 10-second settle line and
 a 30-second underrun summary, so a session log shows what the device granted (a 20 ms burst means

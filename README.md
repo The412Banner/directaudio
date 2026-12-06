@@ -19,7 +19,7 @@ DirectAudio game → winedirectaudio.drv → in-process mixer ──────
 
 ## Status
 
-Device-proven, shipping. Current release **v1.4.1** (the v1.4.0 driver plus a version resource on the 32-bit PE) — built for **three Wine audio interfaces** (Wine 10, Wine 11, and Wine 11 with the *system-thread* mmdevapi that Proton-CachyOS carries; see [Compatibility](#compatibility)) — plus a separate **relay build for the Linux Steam client** (`directaudio-linux-v1.1.0`, see [below](#linux-steam-client--the-relay-build)). Output: 48 kHz · float · stereo.
+Device-proven, shipping. Current release **v1.4.1** (the v1.4.0 driver plus a version resource on the 32-bit PE) — built for **three Wine audio interfaces** (Wine 10, Wine 11, and the *system-thread* mmdevapi that Proton-CachyOS and upstream **Wine 12** carry; see [Compatibility](#compatibility)) — plus a separate **relay build for the Linux Steam client** (`directaudio-linux-v1.1.0`, see [below](#linux-steam-client--the-relay-build)). Output: 48 kHz · float · stereo.
 
 ---
 
@@ -106,12 +106,12 @@ This is event-level only — a handful of lines per session. Per-callback heartb
 
 ## Compatibility
 
-**Supports Wine 10 and Wine 11, and Wine 11's newer system-thread `mmdevapi`** — as three separate builds, because the interface is not versioned and a mismatch is silence, not an error:
+**Supports Wine 10, Wine 11, and the newer system-thread `mmdevapi` (Proton-CachyOS, Wine 12)** — as three separate builds, because the interface is not versioned and a mismatch is silence, not an error:
 
 | build | `dlls/mmdevapi/unixlib.h` | who has it |
 |---|---|---|
 | `wine11` | `main_loop` + `timer_loop` slots, `release_stream` passes the timer thread (sha256 `fdbed263…`) | Valve Proton 11.0 / Experimental / bleeding-edge, GE-Proton 11.x, our bionic 11.0-x layers |
-| `wine11-systhread` | upstream Wine's "use a system thread for the driver loops": `main_loop_start/stop`, **no** `timer_loop`, driver owns its timer thread via `create_unix_thread` (sha256 `0de9fde4…`) | **Proton-CachyOS** 11.0-20260703 / 20261005 (wine-cachyos), our CachyOS layers |
+| `wine11-systhread` | upstream Wine's "use a system thread for the driver loops": `main_loop_start/stop`, **no** `timer_loop`, driver owns its timer thread via `create_unix_thread` (sha256 `0de9fde4…`) | **Proton-CachyOS** 11.0-20260703 / 20261005 (wine-cachyos), our CachyOS layers, **upstream Wine 12.0-rc1** |
 | `wine10` | no MIDI dispatch, PE-side `mmdevdrv.c` (sha256 `1dee03c1…`) | Proton 10.0-4, GE-Proton 10.0-34 |
 
 The quickest field test, with only a built Proton to hand: `nm -D --undefined-only lib/wine/aarch64-unix/winepulse.so | grep -c PsCreateSystemThread` — `1` is system-thread, `0` is the classic table. The `wine11` ↔ `wine11-systhread` split is `#ifdef WINE_MMDEVAPI_SYSTEM_THREADS` in one `directaudio.c`; the proton-wine trees that carry the newer mmdevapi define it in `configure.ac`.
@@ -120,11 +120,13 @@ The Wine 10 ↔ 11 split:  The `mmdevapi` unixlib vtable is index-based, and Win
 
 *Within* Wine 11, every point release is ABI-compatible: **one Wine-11 build serves every 11.0-x layer** (Proton 11.0-1 / 11.0-2, GE-Proton 11.0-3 / 11.0-5 / 11.0-6) — device-verified by hot-swapping a single driver across them (including the 32-bit PE, in a 32-bit game). The same holds within Wine 10 (Proton 10.0-4, GE-Proton 10.0-34). Only the Wine 10 ↔ 11 boundary needs a separate build.
 
+**Wine 12 needs no new build.** Upstream Wine 12.0-rc1's `dlls/mmdevapi/unixlib.h` is byte-identical to Proton-CachyOS's (sha256 `0de9fde4…`), so the same `directaudio.c` built with `WINE_MMDEVAPI_SYSTEM_THREADS` serves it. Our Wine 12.0-rc1 layer (proton-wine `wine-12-rc1`) builds v1.4.1 in-tree that way, and a game opens its AAudio stream through it on a Pocket FIT (December 2026, DiRT Showdown; seen in the log). Not tested: dropping the standalone `wine11-systhread` zip (built in a Wine 11 tree) into a Wine 12 build.
+
 **A complete driver is three files**, and which one loads depends on the **guest game's bitness**, not the Proton build: a 64-bit game loads `lib/wine/aarch64-windows/winedirectaudio.drv`, a 32-bit (wow64) game loads `lib/wine/i386-windows/winedirectaudio.drv`, and both share `lib/wine/aarch64-unix/winedirectaudio.so` (the unixlib — all the AAudio logic lives here). **Ship all three:** omitting the i386 PE silently leaves 32-bit games on whatever driver the layer already carried. (arm64ec vs x86_64 is a compile target, not an ABI split.)
 
 **MIDI is delegated to `winealsa.drv`**, exactly as `winepulse.drv` does. It loads as a dormant library in the game's own process — no daemon, no extra process, and no audio passes through it. If winealsa is unavailable, MIDI is simply absent and audio is unaffected.
 
-**Verified:** D3D9 / D3D11 / D3D12+VKD3D, and WASAPI / FAudio / XAudio2 / DirectSound. Tested on a single device (Adreno 750, Android 14) — **Mali GPUs are untested**.
+**Verified:** D3D9 / D3D11 / D3D12+VKD3D, and WASAPI / FAudio / XAudio2 / DirectSound. Tested on Snapdragon handhelds: AYANEO Pocket FIT (Snapdragon G3 Gen 3, Android 14) and Pocket FIT Elite (Snapdragon 8 Elite / Adreno 830, Android 16; v1.4.1 including the 32-bit driver in a 32-bit game) — **Mali GPUs are untested**.
 
 **Microphone capture (`BANNER_AUDIO_DIRECT_MIC=1`, off by default).** A WASAPI capture endpoint backed by an AAudio `INPUT` stream (48 kHz / float / stereo, `VOICE_COMMUNICATION` preset for platform echo-cancel / noise-suppress / auto-gain) so a Windows game can record the Android mic — e.g. Source-engine voice chat through the genuine Steam voice API. It is the mirror of the render mixer: one shared input stream, opened lazily on the first capture stream and started only on the first `Start`, distributing captured PCM to each capture voice. **Default off is byte-identical to the render-only build** — zero capture endpoints, every capture op `AUDCLNT_E_DEVICE_INVALIDATED` — because a capture endpoint a game can enumerate but not open black-screens titles that probe the mic at startup (God of War, DiRT 3). Turn it on only for a title that wants the mic. **Device-proven** on the Adreno 750 (Android 14): a real 48 kHz mono-mic recording captured through the driver, and TF2's in-game Options → Voice "Test Microphone" meter responding to live input. **Not yet validated:** a real 2-player online voice round-trip, and the input stream's effect on the output latency floor (monitor).
 
@@ -132,22 +134,18 @@ The Wine 10 ↔ 11 split:  The `mmdevapi` unixlib vtable is index-based, and Win
 
 ### Proton layers with DirectAudio built in
 
-**Seven** bionic/arm64ec Proton layers ship DirectAudio (opt-in via the `HKCU\Software\Wine\Drivers` `Audio=directaudio` registry value). **One Wine-11 driver covers all five 11.0-x layers**; the two Wine-10 layers use the Wine-10 build.
+The arm64ec layers of the current consolidated proton-wine release, [bionic layers v19](https://github.com/The412Banner/proton-wine/releases/tag/build-bionic-layers-20261129-v19), ship DirectAudio (opt-in via the `HKCU\Software\Wine\Drivers` `Audio=directaudio` registry value). The driver inside each is the one its proton-wine branch pins as the `dlls/winedirectaudio.drv` submodule — still **v1.3.2**, so a host that wants v1.4.1 drops the matching zip below over it:
 
-| layer | Wine | driver |
-|---|---|---|
-| **GE-Proton 11.0-6** | 11 | `wine11` |
-| **GE-Proton 11.0-5** | 11 | `wine11` |
-| **GE-Proton 11.0-3** | 11 | `wine11` |
-| **Proton 11.0-2** | 11 | `wine11` |
-| **Proton 11.0-1** | 11 | `wine11` |
-| **GE-Proton 10.0-34** | 10 | `wine10` |
-| **Proton 10.0-4** | 10 | `wine10` |
+| layer (v19) | Wine | interface | built-in DirectAudio |
+|---|---|---|---|
+| **DroidDeck-Proton 11.0-14.1** | 11 | `wine11` | v1.3.2 |
+| **GE-Proton 11.0-14** | 11 | `wine11` | v1.3.2 |
+| **Proton 11.0-3** | 11 | `wine11` | v1.3.2 |
+| **Proton 11.0-2** | 11 | `wine11` | v1.3.2 |
+| **GE-Proton 10.0-34** | 10 | `wine10` | v1.3.2 (Wine-10 port) |
+| **Proton 10.0-4** | 10 | `wine10` | v1.3.2 (Wine-10 port) |
 
-The two **Proton-CachyOS** layers (11.0-20260703, 11.0-20261005) carry the `wine11-systhread` build. All are published together as consolidated proton-wine releases (current: [bionic layers v14](https://github.com/The412Banner/proton-wine/releases/tag/build-bionic-layers-20261007-v14)):
-
-- **Current stable — DirectAudio v1.3.1:** [`build-bionic-layers-20260830-fontcap`](https://github.com/The412Banner/proton-wine/releases/tag/build-bionic-layers-20260830-fontcap)
-- **Pre-release, DirectAudio v1.3.2** (unified true-SDK28 + 16 KB-aligned rebuild — CI-green and binary-verified, **not** device-boot-proven): [`build-bionic-layers-20260901-sdk28-16kb-da132`](https://github.com/The412Banner/proton-wine/releases/tag/build-bionic-layers-20260901-sdk28-16kb-da132)
+Older layers: the two **Proton-CachyOS** layers (11.0-20260703, 11.0-20261005, last released in [v14](https://github.com/The412Banner/proton-wine/releases/tag/build-bionic-layers-20261007-v14)) carry the `wine11-systhread` port of v1.3.2. The **Wine 12.0-rc1** layer (not released yet) carries v1.4.1.
 
 Standalone **complete-driver zips** (three ABIs × both page sizes, each the full 3-file set) are attached to the [`directaudio-v1.4.1`](https://github.com/The412Banner/directaudio/releases/tag/directaudio-v1.4.1) release for manual / hot-swap use.
 
@@ -310,6 +308,14 @@ Three products, released together (current: [`directaudio-linux-v1.1.0`](https:/
 
 The helper is interface-free: one binary serves every driver set. The relay protocol (`da_relay_proto.h`, v1) is unchanged; the helper and the sink carry **the field fixes by [MaxsTechReview](https://github.com/maxjivi05) (Max)** from [Droid-Deck/DroidDeck#338](https://github.com/Droid-Deck/DroidDeck/pull/338) — prime before playing, fade on an underrun instead of clicking, one consumer per ring, a 40 ms starting target kept across reopens, a device buffer of at least two bursts, and a sink that never blocks its own thread. Those are what turned the crackle reports on 20 ms-burst devices (AYN Thor, Odin 2) around. Installation, selection in the prefix, the helper's command line and the microphone pipe are in [`docs/linux-relay/INSTALL.md`](docs/linux-relay/INSTALL.md).
 
+**On `main`, not in a release yet — more fixes from DroidDeck, brought home** (DroidDeck had been carrying them in its own copy; the code is now the same in both places):
+
+- the native sink reports its real buffer to PulseAudio, so the Steam client reacts sooner and its sounds play on time — Max ([maxjivi05](https://github.com/maxjivi05)), [#1094](https://github.com/Droid-Deck/DroidDeck/pull/1094)
+- the native sink stops its AAudio stream while PulseAudio has it suspended, so the device can go to sleep — Kurt Himebauch ([xXJSONDeruloXx](https://github.com/xXJSONDeruloXx)), [#1220](https://github.com/Droid-Deck/DroidDeck/pull/1220)
+- optional `control_dir=` link between the native sink's volume/mute and Android's media volume — Kurt Himebauch, [#1621](https://github.com/Droid-Deck/DroidDeck/pull/1621), [#1704](https://github.com/Droid-Deck/DroidDeck/pull/1704)
+- after three stream recoveries with no sound callback (seen after a long sleep), the native sink exits the PulseAudio daemon so the host app starts a fresh one — Max, [#2396](https://github.com/Droid-Deck/DroidDeck/pull/2396)
+- optional `--mic-control <file>` on the relay helper: switch the microphone on and off during a session — Kurt Himebauch, [#1506](https://github.com/Droid-Deck/DroidDeck/pull/1506)
+
 ## Roadmap
 
 Ordered by value against effort. The governing constraint: **none of these may add a daemon or an IPC hop** — the short route to AAudio is the whole point. (The [relay build](#linux-steam-client--the-relay-build) is not an exception to this rule but a different runtime: it exists only where the short route cannot.)
@@ -360,14 +366,14 @@ Then apply the two small integration deltas that live **outside** this directory
 ### Pulling a new version into a consumer
 ```sh
 git -C dlls/winedirectaudio.drv fetch --tags
-git -C dlls/winedirectaudio.drv checkout directaudio-v1.3.2   # pin to a tagged, ABI-matched release
-git add dlls/winedirectaudio.drv && git commit -m "bump directaudio → v1.3.2"
+git -C dlls/winedirectaudio.drv checkout directaudio-v1.4.1   # pin to a tagged, ABI-matched release
+git add dlls/winedirectaudio.drv && git commit -m "bump directaudio → v1.4.1"
 ```
 The consumer always builds from a **pinned** driver commit — reproducible, never a moving target.
 
 ## ABI pinning — the one hard constraint
 
-Each release is **ABI-matched to a Wine base** (the `mmdevapi` unixlib vtable must match the `mmdevapi.dll` it ships with), and now carries a **variant per supported Wine major**: `directaudio-v1.3.2` attaches complete `wine11` **and** `wine10` driver sets (each the 3-file `aarch64` + `i386` PE + unixlib `.so`, for both 4 KB / 16 KB page sizes). CI builds each variant against its own pinned proton-wine ref — `ge-proton11-5-bionic-staging` for Wine 11, `proton_10.0` for Wine 10. New *driver logic* builds fine against a pinned base; a new *Wine major* is a new variant, not a new driver version.
+Each release is **ABI-matched to a Wine base** (the `mmdevapi` unixlib vtable must match the `mmdevapi.dll` it ships with), and carries a **variant per supported audio interface**: `directaudio-v1.4.1` attaches complete `wine11`, `wine11-systhread` **and** `wine10` driver sets (each the 3-file `aarch64` + `i386` PE + unixlib `.so`, for both 4 KB / 16 KB page sizes). CI (`.github/workflows/ci.yml`) builds each variant in a proton-wine tree pinned to an exact commit and checks it — `ge-proton11-bionic` @ `763bbcd5` for `wine11`, `proton_11.0-cachyos-20261005` @ `1c4a733d` for `wine11-systhread`, `proton_10.0` @ `2b202af3` for `wine10`. New *driver logic* builds fine against a pinned base; a new *Wine major* needs a new variant only when its `mmdevapi` interface changes (Wine 12 did not: it shares `wine11-systhread`'s).
 
 ## Contributing
 

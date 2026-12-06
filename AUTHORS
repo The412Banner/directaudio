@@ -26,3 +26,20 @@ Contributions:
         PulseAudio sink's non-blocking half-burst servicing at audio
         priority. Carried into directaudio-relay.c and
         pulse/module-directaudio-sink.c in v1.4.0 / linux-v1.0.0.
+
+    MaxsTechReview (Max, @maxjivi05)  —  2026-10-18, 2026-11-15
+        PulseAudio native sink: reports its real buffer (current ring
+        target as the maximum request, fixed latency updated with it) so
+        the Steam client reacts sooner (Droid-Deck/DroidDeck#1094); exits
+        the audio host after three stream recoveries with no callback so
+        the host starts a fresh one (Droid-Deck/DroidDeck#2396). Carried
+        into pulse/module-directaudio-native-sink.c on main 2026-12-06.
+
+    Kurt Himebauch (@xXJSONDeruloXx)  —  2026-10-20 to 2026-10-28
+        PulseAudio native sink: stops its stream while suspended so the
+        device can sleep (Droid-Deck/DroidDeck#1220) and the optional
+        Android media volume bridge, control_dir= /
+        pulse/android-volume.h (Droid-Deck/DroidDeck#1621, #1704); relay
+        helper --mic-control session mic switch
+        (Droid-Deck/DroidDeck#1506). Carried into this repo on main
+        2026-12-06.
