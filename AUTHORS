@@ -33,7 +33,8 @@ Contributions:
         the Steam client reacts sooner (Droid-Deck/DroidDeck#1094); exits
         the audio host after three stream recoveries with no callback so
         the host starts a fresh one (Droid-Deck/DroidDeck#2396). Carried
-        into pulse/module-directaudio-native-sink.c on main 2026-12-06.
+        into pulse/module-directaudio-native-sink.c in
+        directaudio-linux-v1.2.0.
 
     Kurt Himebauch (@xXJSONDeruloXx)  —  2026-10-20 to 2026-10-28
         PulseAudio native sink: stops its stream while suspended so the
@@ -41,5 +42,5 @@ Contributions:
         Android media volume bridge, control_dir= /
         pulse/android-volume.h (Droid-Deck/DroidDeck#1621, #1704); relay
         helper --mic-control session mic switch
-        (Droid-Deck/DroidDeck#1506). Carried into this repo on main
-        2026-12-06.
+        (Droid-Deck/DroidDeck#1506). Carried into this repo in
+        directaudio-linux-v1.2.0.

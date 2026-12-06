@@ -19,7 +19,7 @@ DirectAudio game → winedirectaudio.drv → in-process mixer ──────
 
 ## Status
 
-Device-proven, shipping. Current release **v1.4.1** (the v1.4.0 driver plus a version resource on the 32-bit PE) — built for **three Wine audio interfaces** (Wine 10, Wine 11, and the *system-thread* mmdevapi that Proton-CachyOS and upstream **Wine 12** carry; see [Compatibility](#compatibility)) — plus a separate **relay build for the Linux Steam client** (`directaudio-linux-v1.1.0`, see [below](#linux-steam-client--the-relay-build)). Output: 48 kHz · float · stereo.
+Device-proven, shipping. Current release **v1.4.1** (the v1.4.0 driver plus a version resource on the 32-bit PE) — built for **three Wine audio interfaces** (Wine 10, Wine 11, and the *system-thread* mmdevapi that Proton-CachyOS and upstream **Wine 12** carry; see [Compatibility](#compatibility)) — plus a separate **relay build for the Linux Steam client** (`directaudio-linux-v1.2.0`, see [below](#linux-steam-client--the-relay-build)). Output: 48 kHz · float · stereo.
 
 ---
 
@@ -297,7 +297,7 @@ game (guest WASAPI) → winedirectaudio.so (glibc, mixes in-process) ──memfd
 - **What it costs:** the ring is primed to 40 ms before playback starts and the device buffer is at least two bursts, so expect roughly **60–70 ms** to the ear against **25–33 ms** in-process. Still well under PulseAudio's usual ~120 ms.
 - **The Steam client's own sound** is a native Linux program's, so it can only ever reach a PulseAudio daemon; what the daemon does next is the choice. **`module-directaudio-native-sink`** *is* DirectAudio for that client: the same AAudio engine as the game driver (adaptive device buffer that grows a burst per xrun, optional decay with a remembered floor, a primed ring with fades instead of clicks, route-change / error reopen, stall watchdog, soft-knee limiter) running inside the daemon, one step from Android, with a ring that only has to cover the IO thread's own jitter (two bursts, grows if short). `module-directaudio-sink` instead feeds the relay's ring — one hop *more*, whose only gain is sharing the device stream with the games; hosts should offer it as "shared output", not as the default.
 
-Three products, released together (current: [`directaudio-linux-v1.1.0`](https://github.com/The412Banner/directaudio/releases/tag/directaudio-linux-v1.1.0)) and built by `.github/workflows/linux.yml`:
+Three products, released together (current: [`directaudio-linux-v1.2.0`](https://github.com/The412Banner/directaudio/releases/tag/directaudio-linux-v1.2.0)) and built by `.github/workflows/linux.yml`:
 
 | zip | what | built in |
 |---|---|---|
@@ -308,7 +308,7 @@ Three products, released together (current: [`directaudio-linux-v1.1.0`](https:/
 
 The helper is interface-free: one binary serves every driver set. The relay protocol (`da_relay_proto.h`, v1) is unchanged; the helper and the sink carry **the field fixes by [MaxsTechReview](https://github.com/maxjivi05) (Max)** from [Droid-Deck/DroidDeck#338](https://github.com/Droid-Deck/DroidDeck/pull/338) — prime before playing, fade on an underrun instead of clicking, one consumer per ring, a 40 ms starting target kept across reopens, a device buffer of at least two bursts, and a sink that never blocks its own thread. Those are what turned the crackle reports on 20 ms-burst devices (AYN Thor, Odin 2) around. Installation, selection in the prefix, the helper's command line and the microphone pipe are in [`docs/linux-relay/INSTALL.md`](docs/linux-relay/INSTALL.md).
 
-**On `main`, not in a release yet — more fixes from DroidDeck, brought home** (DroidDeck had been carrying them in its own copy; the code is now the same in both places):
+**New in `directaudio-linux-v1.2.0` — more fixes from DroidDeck, brought home** (DroidDeck had been carrying them in its own copy; the code is now the same in both places):
 
 - the native sink reports its real buffer to PulseAudio, so the Steam client reacts sooner and its sounds play on time — Max ([maxjivi05](https://github.com/maxjivi05)), [#1094](https://github.com/Droid-Deck/DroidDeck/pull/1094)
 - the native sink stops its AAudio stream while PulseAudio has it suspended, so the device can go to sleep — Kurt Himebauch ([xXJSONDeruloXx](https://github.com/xXJSONDeruloXx)), [#1220](https://github.com/Droid-Deck/DroidDeck/pull/1220)
