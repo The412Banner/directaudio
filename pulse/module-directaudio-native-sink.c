@@ -534,6 +534,10 @@ static void service_ring(struct userdata *u) {
         if (want > 0)
             produce(u, want);
     }
+    if (target != u->seen_target || hw != u->seen_hw_buf) {
+        pa_sink_set_max_request_within_thread(u->sink, (size_t) target * u->frame_size);
+        pa_sink_set_fixed_latency_within_thread(u->sink, frames_to_usec(u, (int64_t) target + (hw > 0 ? hw : 0)));
+    }
     if (target != u->seen_target) {
         if (u->seen_target)
             pa_log("directaudio-native-sink: ring grow: target %d -> %d frames (%d ms)", u->seen_target, target, target * 1000 / DA_RING_RATE);
@@ -726,7 +730,7 @@ int pa__init(pa_module *m) {
     u->sink->userdata = u;
     pa_sink_set_asyncmsgq(u->sink, u->thread_mq.inq);
     pa_sink_set_rtpoll(u->sink, u->rtpoll);
-    pa_sink_set_max_request(u->sink, pa_usec_to_bytes((pa_usec_t) DA_RING_MAX_TARGET_MS * PA_USEC_PER_MSEC, &u->ss));
+    pa_sink_set_max_request(u->sink, (size_t) u->ring->target_frames * u->frame_size);
     /* What clients should keep queued on their side: the ring's starting target plus the device
      * buffer. Grows are reported live through GET_LATENCY. */
     pa_sink_set_fixed_latency(u->sink, frames_to_usec(u, (int64_t) u->ring->target_frames + u->base_buf_frames));
