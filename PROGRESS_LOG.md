@@ -1,5 +1,22 @@
 # DirectAudio — Progress Log / Checkpoint
 
+## 2026-12-06 — directaudio-linux-v1.2.0 RELEASED (main, not Latest)
+
+- User 2026-12-06 ~17:15 EST: "do all 3" (test on device, merge, release).
+- Merged feat/bring-home-dd-fixes into main by fast-forward: main 3d8d8f2 (backup
+  refs/backup/20261206/main-before-bring-home-dd-fixes = d74ea903; diff vs the CI-tested 63f5159c = PROGRESS_LOG only).
+- Release-cut commit d13152e4 (README + AUTHORS: linux-v1.2.0). Tag directaudio-linux-v1.2.0 (annotated) -> d13152e4.
+  linux.yml run 47710733223 (tag push, headSha d13152e4) GREEN incl. release; main runs 47710701220 (d13152e4),
+  47710647704 + ci.yml 47710647687 (3d8d8f2, all 6 driver legs) GREEN.
+- Published 17:35 EST: 4 zips + SHA256SUMS.txt (all OK). Released module-directaudio-native-sink.so (7e9f2a90...)
+  and directaudio-relay (d3d1c6a7...) are byte-identical to the device-tested builds. Driver sets = same driver
+  code as linux-v1.1.0 (0 diff in directaudio.c/Makefile*/headers), rebuilt.
+- Title + notes set by hand (what changed with credits, tested / not tested). The workflow made it Latest; Latest put
+  back on directaudio-v1.4.1 (nothing reads Latest; DroidDeck pins tag + sha256).
+- Open: DroidDeck can now drop its vendored sink copy + microphone-toggle.patch and pin directaudio-linux-v1.2.0
+  (DroidDeck PR = user word). proton-wine layer branches still pin v1.3.2. Branch feat/bring-home-dd-fixes kept
+  (delete = user word).
+
 ## 2026-12-06 — DroidDeck fixes brought home + docs refresh (feat/bring-home-dd-fixes, CI green, device-tested on the Pocket FIT)
 
 - Why: user 2026-12-06 ~17:00 EST, "start" on items 1+2 of the DirectAudio audit: (1) the README was out of date
