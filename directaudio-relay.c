@@ -63,6 +63,7 @@
 #include <android/log.h>
 
 #include "da_relay_proto.h"
+#include "da_speakers.h"
 
 /* ---- logging --------------------------------------------------------------
  * Everything goes to logcat (tag "DA-Relay", the same place the in-process
@@ -73,6 +74,8 @@ static int g_verbose;
 static const char *g_mic_control;
 static int g_mic_enabled = 1;
 static pthread_mutex_t g_mic_operations = PTHREAD_MUTEX_INITIALIZER;
+static const char *g_speakers_control;
+static uint32_t g_speakers = DA_STEREO;     /* what Android renders on the current route */
 
 static void rlog(const char *fmt, ...)
 {
@@ -101,7 +104,6 @@ static void futex_wake_all(volatile uint32_t *word)
 }
 
 /* ---- tunables (the in-process driver's, same defaults) --------------------- */
-#define DA_KNEE               0.75f
 #define DA_DEFAULT_MS         12
 #define DA_DEFAULT_MAX_MS     100
 #define DA_FREEZE_GAP_NS      500000000ull
@@ -175,6 +177,14 @@ struct client
     int primed;
     int starved;
 
+    /* The ring keeps the layout the game was told about for as long as the game lives. The stream starts out
+     * stereo and takes the route's speakers once the game plays something stereo cannot place, so a game that
+     * only ever fills the front pair stays on the low-latency path. */
+    uint32_t speakers;            /* the ring's layout */
+    struct da_remix remix;        /* ring -> stream, owned by whoever holds `consuming` */
+    int surround;                 /* heard some */
+    uint32_t asked;               /* speakers the stream was last opened for */
+
     /* capture: this game's ring, fed by the shared microphone (see g_mic) */
     int in_fd;
     struct da_ring *in;
@@ -187,9 +197,9 @@ static pthread_mutex_t g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct client *g_clients;
 
 /* ---- rings --------------------------------------------------------------- */
-static int ring_create(uint32_t cap_frames, uint32_t rate, struct da_ring **out, int *fd_out)
+static int ring_create(uint32_t cap_frames, uint32_t rate, uint32_t speakers, struct da_ring **out, int *fd_out)
 {
-    size_t bytes = da_ring_bytes(cap_frames);
+    size_t bytes = da_ring_bytes(cap_frames, (uint32_t)da_channels(speakers));
     int fd = (int)syscall(SYS_memfd_create, "da_ring", 0);
     struct da_ring *r;
 
@@ -202,7 +212,8 @@ static int ring_create(uint32_t cap_frames, uint32_t rate, struct da_ring **out,
     r->version = DA_RELAY_VERSION;
     r->cap_frames = cap_frames;
     r->rate = rate;
-    r->channels = DA_RING_CHANNELS;
+    r->channels = (uint32_t)da_channels(speakers);
+    r->speakers = speakers;
     *out = r;
     *fd_out = fd;
     return 0;
@@ -214,7 +225,7 @@ static void ring_destroy(struct da_ring *r, int fd)
     {
         __atomic_store_n(&r->quit, 1, __ATOMIC_SEQ_CST);
         futex_wake_all(&r->wake);
-        munmap(r, da_ring_bytes(r->cap_frames));
+        munmap(r, da_ring_bytes(r->cap_frames, r->channels));
     }
     if (fd >= 0) close(fd);
 }
@@ -222,7 +233,7 @@ static void ring_destroy(struct da_ring *r, int fd)
 /* ---- OUTPUT stream ------------------------------------------------------- */
 static void request_reopen(struct client *c, const char *why);
 
-static void fade(float *p, uint32_t frames, int in)
+static void fade(float *p, uint32_t frames, uint32_t channels, int in)
 {
     uint32_t i, ch;
 
@@ -230,8 +241,33 @@ static void fade(float *p, uint32_t frames, int in)
     {
         float g = (float)(in ? i + 1 : frames - i) / (float)(frames + 1);
 
-        for (ch = 0; ch < DA_RING_CHANNELS; ch++) p[(size_t)i * DA_RING_CHANNELS + ch] *= g;
+        for (ch = 0; ch < channels; ch++) p[(size_t)i * channels + ch] *= g;
     }
+}
+
+/* Ring frames to device frames. A fold can pass full scale and the driver leaves a multichannel mix
+ * unlimited for it, so that mix is limited here, last. */
+static void play(struct client *c, uint32_t slot, float *out, uint32_t frames)
+{
+    const float *in = &c->out->data[(size_t)slot * c->remix.from_channels];
+    size_t samples = (size_t)frames * c->remix.to_channels;
+
+    if (c->remix.from == c->remix.to)
+        memcpy(out, in, samples * sizeof(float));
+    else
+    {
+        memset(out, 0, samples * sizeof(float));
+        da_remix_add(&c->remix, in, out, frames);
+    }
+    if (c->speakers == DA_STEREO) return;
+    da_limit(out, (uint32_t)samples);
+    if (!c->surround && da_has_surround(in, frames, c->speakers))
+        __atomic_store_n(&c->surround, 1, __ATOMIC_RELEASE);
+}
+
+static uint32_t wanted_speakers(struct client *c)
+{
+    return __atomic_load_n(&c->surround, __ATOMIC_ACQUIRE) ? __atomic_load_n(&g_speakers, __ATOMIC_ACQUIRE) : DA_STEREO;
 }
 
 /* The AAudio data callback: pull one block from the render ring. This is the
@@ -246,14 +282,20 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
     AAudioStream *live = __atomic_load_n(&c->aq, __ATOMIC_SEQ_CST);
     uint32_t cap = r->cap_frames;
     uint32_t frames = (uint32_t)numFrames;
-    uint32_t ridx, avail, n = 0, i;
+    uint32_t speakers = da_speakers_of(aq), channels = (uint32_t)da_channels(speakers);
+    uint32_t ridx, avail, n = 0;
     int fade_in = 0, short_read = 0, starving = 0;
     uint64_t now;
 
     if ((live && aq != live) || __atomic_exchange_n(&c->consuming, 1, __ATOMIC_ACQUIRE))
     {
-        memset(out, 0, (size_t)frames * DA_RING_CHANNELS * sizeof(float));
+        memset(out, 0, (size_t)frames * channels * sizeof(float));
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+    if (c->remix.to != speakers)
+    {
+        da_remix_init(&c->remix, c->speakers, speakers);
+        c->primed = c->starved = 0;     /* the queue still has the last stream's depth */
     }
 
     ridx = __atomic_load_n(&r->ridx, __ATOMIC_ACQUIRE);
@@ -274,23 +316,22 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
 
         n = frames < avail ? frames : avail;
         first = cap - slot < n ? cap - slot : n;
-        memcpy(out, &r->data[(size_t)slot * DA_RING_CHANNELS], (size_t)first * DA_RING_CHANNELS * sizeof(float));
-        if (n > first)
-            memcpy(out + (size_t)first * DA_RING_CHANNELS, r->data, (size_t)(n - first) * DA_RING_CHANNELS * sizeof(float));
+        play(c, slot, out, first);
+        if (n > first) play(c, 0, out + (size_t)first * channels, n - first);
         if (fade_in)
-            fade(out, n < DA_FADE_FRAMES ? n : DA_FADE_FRAMES, 1);
+            fade(out, n < DA_FADE_FRAMES ? n : DA_FADE_FRAMES, channels, 1);
         if (n < frames)
         {
             uint32_t tail = n < DA_FADE_FRAMES ? n : DA_FADE_FRAMES;
 
-            fade(out + (size_t)(n - tail) * DA_RING_CHANNELS, tail, 0);
+            fade(out + (size_t)(n - tail) * channels, tail, channels, 0);
             c->primed = 0;
             c->starved = 1;
             short_read = 1;
         }
         __atomic_store_n(&r->ridx, ridx + n, __ATOMIC_RELEASE);
     }
-    for (i = n * DA_RING_CHANNELS; i < frames * DA_RING_CHANNELS; i++) out[i] = 0.0f;
+    memset(out + (size_t)n * channels, 0, (size_t)(frames - n) * channels * sizeof(float));
     __atomic_store_n(&c->consuming, 0, __ATOMIC_RELEASE);
 
     __atomic_add_fetch(&r->wake, 1, __ATOMIC_RELEASE);
@@ -416,9 +457,9 @@ static void apply_runtime_overrides(struct client *c)
     else if (g_rt_perf == 2) c->perf = AAUDIO_PERFORMANCE_MODE_POWER_SAVING;
 }
 
-/* Port of mixer_open_stream: 48 kHz / float / stereo, buffer from the ms or
- * frame form rounded up to a burst, capacity from the ceiling. */
-static aaudio_result_t open_output(struct client *c, AAudioStream **out)
+/* Port of mixer_open_stream: 48 kHz / float, buffer from the ms or frame form
+ * rounded up to a burst, capacity from the ceiling. */
+static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, AAudioStream **out)
 {
     AAudioStreamBuilder *builder = NULL;
     AAudioStream *aq = NULL;
@@ -429,11 +470,11 @@ static aaudio_result_t open_output(struct client *c, AAudioStream **out)
     if (r != AAUDIO_OK || !builder) return r != AAUDIO_OK ? r : AAUDIO_ERROR_NO_MEMORY;
 
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-    AAudioStreamBuilder_setSharingMode(builder, c->share);
+    AAudioStreamBuilder_setSharingMode(builder, speakers == DA_STEREO ? c->share : AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setPerformanceMode(builder, c->perf);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-    AAudioStreamBuilder_setChannelCount(builder, DA_RING_CHANNELS);
+    da_ask_for_speakers(builder, speakers);
     AAudioStreamBuilder_setSampleRate(builder, DA_RING_RATE);
     AAudioStreamBuilder_setDataCallback(builder, out_cb, c);
     AAudioStreamBuilder_setErrorCallback(builder, out_error_cb, c);
@@ -445,6 +486,7 @@ static aaudio_result_t open_output(struct client *c, AAudioStream **out)
     r = AAudioStreamBuilder_openStream(builder, &aq);
     AAudioStreamBuilder_delete(builder);
     if (r != AAUDIO_OK || !aq) return r != AAUDIO_OK ? r : AAUDIO_ERROR_INTERNAL;
+    if (da_speakers_of(aq) != speakers) { AAudioStream_close(aq); return AAUDIO_ERROR_INVALID_FORMAT; }
 
     {
         int32_t capf = AAudioStream_getBufferCapacityInFrames(aq);
@@ -475,7 +517,8 @@ static aaudio_result_t open_output(struct client *c, AAudioStream **out)
 
             if (floor < DA_RING_MIN_TARGET_MS * DA_RING_RATE / 1000) floor = DA_RING_MIN_TARGET_MS * DA_RING_RATE / 1000;
             if (floor > c->ring_max_target) floor = c->ring_max_target;
-            if (__atomic_load_n(&c->out->target_frames, __ATOMIC_ACQUIRE) < floor)
+            /* Android spatializes in longer bursts: a queue sized for one kind of stream is wrong for the other. */
+            if (__atomic_load_n(&c->out->target_frames, __ATOMIC_ACQUIRE) < floor || (c->asked && speakers != c->asked))
                 __atomic_store_n(&c->out->target_frames, floor, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&c->out->hw_burst, burst, __ATOMIC_RELAXED);
@@ -488,9 +531,9 @@ static aaudio_result_t open_output(struct client *c, AAudioStream **out)
     c->last_decay_ns = 0;
     __atomic_store_n(&c->out->hw_buf_frames, c->base_buf_frames, __ATOMIC_RELAXED);
 
-    REVENT("[%d] open: buffer %d frames (%d ms) burst %d cap %d perf %d sharing req=%d got=%d"
+    REVENT("[%d] %sopen: buffer %d frames (%d ms) burst %d cap %d perf %d sharing req=%d got=%d"
            " ring target %d - device adds its own output latency",
-           c->pid, c->base_buf_frames, c->base_buf_frames * 1000 / DA_RING_RATE,
+           c->pid, speakers == DA_STEREO ? "" : "surround ", c->base_buf_frames, c->base_buf_frames * 1000 / DA_RING_RATE,
            AAudioStream_getFramesPerBurst(aq), AAudioStream_getBufferCapacityInFrames(aq),
            AAudioStream_getPerformanceMode(aq), c->share, AAudioStream_getSharingMode(aq),
            c->out->target_frames);
@@ -503,6 +546,20 @@ static aaudio_result_t open_output(struct client *c, AAudioStream **out)
     __atomic_store_n(&c->out->state, DA_RING_PLAYING, __ATOMIC_RELEASE);
     *out = aq;
     return AAUDIO_OK;
+}
+
+static aaudio_result_t open_output(struct client *c, AAudioStream **out)
+{
+    uint32_t speakers = wanted_speakers(c);
+    aaudio_result_t r = open_speakers(c, speakers, out);
+
+    if (r != AAUDIO_OK && speakers != DA_STEREO)
+    {
+        REVENT("[%d] no surround output on this route (%d); folding to stereo", c->pid, r);
+        r = open_speakers(c, DA_STEREO, out);
+    }
+    c->asked = speakers;
+    return r;
 }
 
 static void *reopen_thread(void *user)
@@ -530,6 +587,9 @@ static void *reopen_thread(void *user)
         {
             AAudioStream_requestStop(old);
             AAudioStream_close(old);
+            /* Its last callbacks may have counted an underrun and grown a buffer that is gone now. */
+            c->last_xrun = AAudioStream_getXRunCount(neu);
+            __atomic_store_n(&c->out->hw_buf_frames, AAudioStream_getBufferSizeInFrames(neu), __ATOMIC_RELAXED);
             RLOG("[%d] reopened output", c->pid);
         }
 
@@ -967,7 +1027,7 @@ static int mic_attach_client(struct client *c)
         return -1;
     }
     if (ring_create((uint32_t)((int64_t)DA_CAPTURE_RING_MS * g_mic.in_rate / 1000),
-                    (uint32_t)g_mic.in_rate, &c->in, &c->in_fd) != 0)
+                    (uint32_t)g_mic.in_rate, DA_STEREO, &c->in, &c->in_fd) != 0)
         return -1;
     __atomic_store_n(&c->in->state, DA_RING_PLAYING, __ATOMIC_RELEASE);
     return 0;
@@ -1283,6 +1343,7 @@ static void *client_thread(void *user)
     c->decay = !!(h.flags & DA_HELLO_DECAY);
     c->watchdog = !!(h.flags & DA_HELLO_WATCHDOG);
     c->mic = !!(h.flags & DA_HELLO_MIC);
+    c->speakers = da_layout_or_stereo(DA_HELLO_SPEAKERS(h.flags));
     c->target_ms = h.target_ms;
     c->max_ms = h.max_ms;
     c->target_frames = h.target_frames;
@@ -1308,7 +1369,7 @@ static void *client_thread(void *user)
     ack.magic = DA_ACK_MAGIC;
 
     /* render ring + output stream */
-    if (ring_create(DA_RING_CAP_MS * DA_RING_RATE / 1000, DA_RING_RATE, &c->out, &c->out_fd) != 0)
+    if (ring_create(DA_RING_CAP_MS * DA_RING_RATE / 1000, DA_RING_RATE, c->speakers, &c->out, &c->out_fd) != 0)
     {
         ack.status = AAUDIO_ERROR_NO_MEMORY;
         goto reply;
@@ -1348,8 +1409,8 @@ reply:
         client_teardown(c);
         return NULL;
     }
-    REVENT("[%d] serving: out ring %d frames, in ring %d frames @ %d", c->pid,
-           ack.out_cap_frames, ack.in_cap_frames, ack.in_rate);
+    REVENT("[%d] serving: out ring %d frames x %d channels (speakers 0x%x), in ring %d frames @ %d", c->pid,
+           ack.out_cap_frames, da_channels(c->speakers), c->speakers, ack.in_cap_frames, ack.in_rate);
 
     /* Now just listen: mic start/stop, and EOF when the game exits. */
     for (;;)
@@ -1369,6 +1430,28 @@ reply:
     return NULL;
 }
 
+static void speakers_control_update(void)
+{
+    uint32_t speakers;
+    struct client *c;
+
+    if (g_speakers_control)
+    {
+        speakers = da_read_speakers(g_speakers_control);
+        if (speakers != __atomic_load_n(&g_speakers, __ATOMIC_ACQUIRE))
+        {
+            __atomic_store_n(&g_speakers, speakers, __ATOMIC_RELEASE);
+            REVENT("speakers on this route: 0x%x", speakers);
+        }
+    }
+    pthread_mutex_lock(&g_clients_lock);
+    for (c = g_clients; c; c = c->next)
+        if (!c->dead && __atomic_load_n(&c->aq, __ATOMIC_SEQ_CST) && wanted_speakers(c) != c->asked &&
+            !__atomic_load_n(&c->reopen_running, __ATOMIC_SEQ_CST))
+            request_reopen(c, wanted_speakers(c) == DA_STEREO ? "stereo" : "surround");
+    pthread_mutex_unlock(&g_clients_lock);
+}
+
 /* ---- housekeeping: watchdog tick + mailbox watch, once a second ------------- */
 static void *housekeeping_thread(void *unused)
 {
@@ -1383,6 +1466,7 @@ static void *housekeeping_thread(void *unused)
 
         nanosleep(&iv, NULL);
         mic_control_update();
+        speakers_control_update();
         if (++tick % 10) continue;
 
         if (g_rt_path[0])
@@ -1430,8 +1514,9 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--socket") && i + 1 < argc) path = argv[++i];
         else if (!strcmp(argv[i], "--mic-fifo") && i + 1 < argc) fifo_path = argv[++i];
         else if (!strcmp(argv[i], "--mic-control") && i + 1 < argc) g_mic_control = argv[++i];
+        else if (!strcmp(argv[i], "--speakers-control") && i + 1 < argc) g_speakers_control = argv[++i];
         else if (!strcmp(argv[i], "--log")) g_verbose = 1;
-        else { fprintf(stderr, "usage: directaudio-relay --socket <path> [--mic-fifo <path>] [--mic-control <path>] [--log]\n"); return 2; }
+        else { fprintf(stderr, "usage: directaudio-relay --socket <path> [--mic-fifo <path>] [--mic-control <path>] [--speakers-control <path>] [--log]\n"); return 2; }
     }
     if (!path)
     {

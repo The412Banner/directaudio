@@ -101,6 +101,7 @@ extern __attribute__((weak)) void AAudioStreamBuilder_setInputPreset(AAudioStrea
 #include "wine/unixlib.h"
 
 #include "../mmdevapi/unixlib.h"
+#include "da_layout.h"
 
 /* WINE_MMDEVAPI_SYSTEM_THREADS: newer mmdevapi (upstream Wine "Use a system
  * thread for the audio driver main loop / timer loop thread", carried by e.g.
@@ -153,7 +154,7 @@ struct directaudio_stream
     int32_t last_xrun;
 
     /* software gain (AAudio NDK has no per-stream volume) */
-    float vols[8];
+    float vols[DA_MAX_CHANNELS];
     BOOL vols_active;
 
     /* route-follow reopen guard */
@@ -163,6 +164,7 @@ struct directaudio_stream
     int in_mixer;        /* registered with the shared output mixer */
     double rs_pos;       /* fractional resample read position (voice rate != 48k) */
     BOOL is_float;       /* source samples are 32-bit float (else PCM by wBitsPerSample) */
+    struct da_remix remix; /* the voice's own layout -> the mix's, set when it joins the mixer */
 
     /* in-process capture voice state (see the capture subsystem). A stream is
      * either a render voice (in_mixer) or a capture voice (in_capture), never
@@ -354,17 +356,14 @@ static aaudio_format_t fmt_to_aaudio(const WAVEFORMATEX *fmt)
  * 5). One mixed output = one callback and one buffer to keep full, with the final
  * hardware mix still done by AudioFlinger. This is what pulse/alsa get from their
  * daemon's mixer, but done in-process here with no daemon and no IPC.
- * Output is fixed 48 kHz / float / stereo (our advertised shared mix format);
- * each voice is format-converted, channel down/up-mixed to stereo, and linearly
- * resampled if its rate differs, as it is summed in. */
+ * Output is 48 kHz / float in one speaker layout (our advertised shared mix
+ * format): stereo, or what the host said the device renders. Each voice is
+ * format-converted, placed in that layout, and linearly resampled if its rate
+ * differs, as it is summed in. */
 
 #define MIX_OUT_RATE     48000
-#define MIX_OUT_CHANNELS 2
+#define MIC_CHANNELS     2
 #define MIX_MAX_VOICES   64
-
-/* Where the output limiter starts compressing. High enough that normal material
- * never reaches it, low enough to have room to bend before full scale. */
-#define DA_KNEE 0.75f
 
 /* Shipping defaults, used when the host sets no buffer config at all - which is
  * the normal case for a host that bundles this driver without wiring the env up.
@@ -393,6 +392,7 @@ struct directaudio_mixer
     AAudioStream *aq;
     struct directaudio_stream *voices[MIX_MAX_VOICES];
     int nvoices;
+    uint32_t speakers;    /* the mix's layout, fixed when the output opens */
     aaudio_performance_mode_t perf;
     aaudio_sharing_mode_t share;
     BOOL adaptive;
@@ -485,6 +485,13 @@ static int da_log = 0;
  * env-at-launch knob, not a live mailbox key. */
 static BOOL da_mic_enabled = FALSE;
 
+/* The speakers the endpoint has, as a WAVEFORMATEXTENSIBLE mask. The host sets
+ * BANNER_AUDIO_DIRECT_SPEAKERS to what the device renders when the game starts
+ * (0x3f = 5.1, 0x63f = 7.1; decimal or 0x hex); without it the endpoint is the
+ * stereo one it always was. Read once at attach, like the microphone gate: a
+ * game asks for the mix format once and sizes its own output from the answer. */
+static uint32_t da_speakers = DA_STEREO;
+
 /* --- live runtime config ("mailbox") --------------------------------------
  * BANNER_AUDIO_DIRECT_RUNTIME names a flat KEY=VALUE file the host app rewrites
  * when the in-game cog changes a setting. A low-frequency watcher thread (1 s,
@@ -533,47 +540,34 @@ static inline float samp_to_float(const struct directaudio_stream *v, const BYTE
     }
 }
 
-/* down/up-mix an N-channel source frame to stereo. WAVEFORMATEX channel order:
- * mono; L R; 5.1 = FL FR C LFE BL BR; 7.1 = FL FR C LFE BL BR SL SR. */
-static inline void downmix_stereo(int ch, const float *s, float *L, float *R)
+/* n voice frames from (lcl_offs+idx) on, in the voice's own layout, as float */
+static inline void voice_read(struct directaudio_stream *v, UINT32 idx, UINT32 n, float *dst)
 {
-    const float c = 0.7071f;
-    switch (ch)
-    {
-    case 1:  *L = *R = s[0]; return;
-    case 2:  *L = s[0]; *R = s[1]; return;
-    case 3:  *L = s[0]; *R = s[1]; return;                    /* 2.1: drop LFE */
-    case 4:  *L = s[0] + c*s[2]; *R = s[1] + c*s[3]; return;  /* quad */
-    case 6:  *L = s[0] + c*s[2] + c*s[4];                     /* 5.1 */
-             *R = s[1] + c*s[2] + c*s[5]; return;
-    case 8:  *L = s[0] + c*s[2] + c*s[4] + c*s[6];            /* 7.1 */
-             *R = s[1] + c*s[2] + c*s[5] + c*s[7]; return;
-    default: *L = s[0]; *R = (ch > 1) ? s[1] : s[0]; return;
-    }
-}
-
-/* read the voice frame at (lcl_offs+idx), down-mixed to stereo float */
-static inline void voice_frame_stereo(struct directaudio_stream *v, UINT32 idx,
-                                      float *L, float *R)
-{
-    UINT32 pos = (v->lcl_offs_frames + idx) % v->bufsize_frames;
-    const BYTE *frame = v->local_buffer + (size_t)pos * v->fmt->nBlockAlign;
     int ch = v->fmt->nChannels, c;
-    float s[8];
+    UINT32 f;
 
-    if (ch > 8) ch = 8;
-    for (c = 0; c < ch; c++)
+    for (f = 0; f < n; f++, dst += ch)
     {
-        float val = samp_to_float(v, frame, c);
-        if (v->vols_active) val *= v->vols[c < 8 ? c : 7];
-        s[c] = val;
+        UINT32 pos = (v->lcl_offs_frames + idx + f) % v->bufsize_frames;
+        const BYTE *frame = v->local_buffer + (size_t)pos * v->fmt->nBlockAlign;
+
+        for (c = 0; c < ch; c++)
+        {
+            float val = samp_to_float(v, frame, c);
+            if (v->vols_active) val *= v->vols[c];
+            dst[c] = val;
+        }
     }
-    downmix_stereo(ch, s, L, R);
 }
 
-/* sum one voice into the stereo float mix buffer (out holds numFrames*2 floats) */
+#define VOICE_BLOCK 64
+
+/* sum one voice into the float mix buffer, in the mix's layout */
 static void mix_voice(struct directaudio_stream *v, float *out, int32_t numFrames)
 {
+    float block[VOICE_BLOCK * DA_MAX_CHANNELS];
+    int ch = v->fmt->nChannels;
+
     pthread_mutex_lock(&v->lock);
 
     if (!v->playing || v->held_frames == 0)
@@ -584,13 +578,12 @@ static void mix_voice(struct directaudio_stream *v, float *out, int32_t numFrame
 
     if (v->aa_rate == MIX_OUT_RATE)
     {
-        UINT32 n = min((UINT32)numFrames, v->held_frames), f;
-        for (f = 0; f < n; f++)
+        UINT32 n = min((UINT32)numFrames, v->held_frames), f, k;
+        for (f = 0; f < n; f += k)
         {
-            float L, R;
-            voice_frame_stereo(v, f, &L, &R);
-            out[2*f]     += L;
-            out[2*f + 1] += R;
+            k = min(n - f, VOICE_BLOCK);
+            voice_read(v, f, k, block);
+            da_remix_add(&v->remix, block, out + (size_t)f * v->remix.to_channels, k);
         }
         v->lcl_offs_frames = (v->lcl_offs_frames + n) % v->bufsize_frames;
         v->held_frames -= n;
@@ -598,20 +591,25 @@ static void mix_voice(struct directaudio_stream *v, float *out, int32_t numFrame
     else /* linear resample voice rate -> 48 kHz */
     {
         double ratio = (double)v->aa_rate / MIX_OUT_RATE;
-        int32_t f, consumed;
-        for (f = 0; f < numFrames; f++)
+        int32_t f, k, consumed;
+        int c;
+        for (f = 0; f < numFrames; f += k)
         {
-            UINT32 i0 = (UINT32)v->rs_pos;
-            float L0, R0, L1, R1;
-            double frac;
+            for (k = 0; k < VOICE_BLOCK && f + k < numFrames; k++)
+            {
+                UINT32 i0 = (UINT32)v->rs_pos;
+                float pair[2 * DA_MAX_CHANNELS];
+                double frac;
 
-            if (i0 + 1 >= v->held_frames) break;   /* ran dry - remaining stays silent */
-            voice_frame_stereo(v, i0, &L0, &R0);
-            voice_frame_stereo(v, i0 + 1, &L1, &R1);
-            frac = v->rs_pos - i0;
-            out[2*f]     += (float)(L0 + (L1 - L0) * frac);
-            out[2*f + 1] += (float)(R0 + (R1 - R0) * frac);
-            v->rs_pos += ratio;
+                if (i0 + 1 >= v->held_frames) break;   /* ran dry - remaining stays silent */
+                voice_read(v, i0, 2, pair);
+                frac = v->rs_pos - i0;
+                for (c = 0; c < ch; c++)
+                    block[k * ch + c] = (float)(pair[c] + (pair[ch + c] - pair[c]) * frac);
+                v->rs_pos += ratio;
+            }
+            if (!k) break;
+            da_remix_add(&v->remix, block, out + (size_t)f * v->remix.to_channels, k);
         }
         consumed = (int32_t)v->rs_pos;
         if (consumed > (int32_t)v->held_frames) consumed = v->held_frames;
@@ -632,9 +630,10 @@ static void mix_voice(struct directaudio_stream *v, float *out, int32_t numFrame
  * relay pump thread in the relay build; the samples are identical either way. */
 static void mix_block(struct directaudio_mixer *mx, float *out, int32_t numFrames)
 {
-    int32_t i, n2 = numFrames * MIX_OUT_CHANNELS;
+    uint32_t samples = (uint32_t)numFrames * da_channels(mx->speakers);
+    int i;
 
-    memset(out, 0, (size_t)n2 * sizeof(float));
+    memset(out, 0, samples * sizeof(float));
 
     pthread_mutex_lock(&mx->lock);
     for (i = 0; i < mx->nvoices; i++)
@@ -642,29 +641,20 @@ static void mix_block(struct directaudio_mixer *mx, float *out, int32_t numFrame
     pthread_mutex_unlock(&mx->lock);
 
     /* Soft knee instead of a hard clip. Two things push the mix past full scale:
-     * several voices summing, and the multichannel fold in downmix_stereo(), which
-     * is a correct ITU-style fold (centre and surrounds at -3 dB) but carries NO
-     * headroom - a 5.1 source peaks at 1 + 0.7071 + 0.7071 = 2.41x. Hard clipping
-     * that is the audible failure: flat tops, and the harmonics they generate.
+     * several voices summing, and a multichannel fold to stereo, which is a correct
+     * ITU-style fold (centre and surrounds at -3 dB) but carries NO headroom - a 5.1
+     * source peaks at 1 + 0.7071 + 0.7071 = 2.41x. Hard clipping that is the audible
+     * failure: flat tops, and the harmonics they generate.
      *
      * Below DA_KNEE the signal is untouched, so ordinary material is bit-identical
      * and nothing gets quieter - the alternative, scaling every fold down by 2.41x,
      * would cost 7.6 dB on all surround content to protect a peak it rarely hits.
      * Above the knee it compresses along u/(1+u), which is C1-continuous at the
-     * knee and asymptotic to 1.0, so it can never wrap or overshoot. Two multiplies
-     * and a divide on the samples that need it, none on the ones that do not. */
-    for (i = 0; i < n2; i++)
-    {
-        float x = out[i];
-        float a = x < 0.0f ? -x : x;
-
-        if (a > DA_KNEE)
-        {
-            float u = (a - DA_KNEE) / (1.0f - DA_KNEE);
-            float y = DA_KNEE + (1.0f - DA_KNEE) * (u / (1.0f + u));
-            out[i] = x < 0.0f ? -y : y;
-        }
-    }
+     * knee and asymptotic to 1.0, so it can never wrap or overshoot.
+     *
+     * A multichannel mix leaves here unlimited: the helper may still have to fold it
+     * for the route in use, and limits what comes out of that. */
+    if (mx->speakers == DA_STEREO) da_limit(out, samples);
 }
 
 #ifndef DA_RELAY
@@ -963,7 +953,7 @@ static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStr
     if (AAudioStreamBuilder_setUsage && android_get_device_api_level() >= 28)
         AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-    AAudioStreamBuilder_setChannelCount(builder, MIX_OUT_CHANNELS);
+    AAudioStreamBuilder_setChannelCount(builder, da_channels(mx->speakers));
     AAudioStreamBuilder_setSampleRate(builder, MIX_OUT_RATE);
     AAudioStreamBuilder_setDataCallback(builder, mixer_cb, mx);
     AAudioStreamBuilder_setErrorCallback(builder, mixer_error_cb, mx);
@@ -1126,7 +1116,7 @@ static void *mixer_reopen_thread(void *user)
 
 #ifdef DA_RELAY
 static int relay_connect(const struct directaudio_stream *cfg);
-static struct da_ring *relay_out_ring(void);
+static struct da_ring *relay_out_ring(uint32_t *speakers);
 static struct da_ring *relay_in_ring(int32_t *rate);
 static void *relay_pump_thread(void *user);
 #endif
@@ -1155,7 +1145,7 @@ static aaudio_result_t mixer_ensure_open(struct directaudio_mixer *mx,
 #ifdef DA_RELAY
     /* The helper opens the real stream with this config; what comes back is a
      * ring to keep full. The pump is the relay build's data callback. */
-    if (relay_connect(cfg) != 0 || !(mx->ring = relay_out_ring()))
+    if (relay_connect(cfg) != 0 || !(mx->ring = relay_out_ring(&mx->speakers)))
         return AAUDIO_ERROR_UNAVAILABLE;
     mx->pump_quit = 0;
     if (pthread_create(&mx->pump_th, NULL, relay_pump_thread, mx) != 0)
@@ -1166,8 +1156,22 @@ static aaudio_result_t mixer_ensure_open(struct directaudio_mixer *mx,
     mx->pump_up = 1;
     return AAUDIO_OK;
 #else
+    mx->speakers = DA_STEREO;
     return mixer_open_stream(mx, &mx->aq);
 #endif
+}
+
+static DWORD get_channel_mask(unsigned int channels);
+
+/* The layout of a guest format: its own mask when that names every channel, else the usual one for the count. */
+static uint32_t format_speakers(const WAVEFORMATEX *fmt)
+{
+    const WAVEFORMATEXTENSIBLE *fex = (const WAVEFORMATEXTENSIBLE *)fmt;
+
+    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && !(fex->dwChannelMask & ~DA_POSITIONS) &&
+        da_channels(fex->dwChannelMask) == fmt->nChannels)
+        return fex->dwChannelMask;
+    return get_channel_mask(fmt->nChannels);
 }
 
 static aaudio_result_t mixer_add_voice(struct directaudio_mixer *mx, struct directaudio_stream *v)
@@ -1181,6 +1185,7 @@ static aaudio_result_t mixer_add_voice(struct directaudio_mixer *mx, struct dire
         if (mx->nvoices < MIX_MAX_VOICES)
         {
             v->rs_pos = 0.0;
+            da_remix_init(&v->remix, format_speakers(v->fmt), mx->speakers);
             v->in_mixer = 1;
             mx->voices[mx->nvoices++] = v;
         }
@@ -1500,7 +1505,7 @@ static aaudio_result_t capture_open_stream(struct directaudio_capture *cap, AAud
     if (AAudioStreamBuilder_setInputPreset && android_get_device_api_level() >= 28)
         AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-    AAudioStreamBuilder_setChannelCount(builder, MIX_OUT_CHANNELS);
+    AAudioStreamBuilder_setChannelCount(builder, MIC_CHANNELS);
     AAudioStreamBuilder_setSampleRate(builder, MIX_OUT_RATE);
     AAudioStreamBuilder_setDataCallback(builder, capture_cb, cap);
     AAudioStreamBuilder_setErrorCallback(builder, capture_error_cb, cap);
@@ -1526,7 +1531,7 @@ static void capture_note_geometry(struct directaudio_capture *cap, AAudioStream 
     cap->in_channels = AAudioStream_getChannelCount(aq);
     cap->in_format = AAudioStream_getFormat(aq);
     if (cap->in_rate <= 0) cap->in_rate = MIX_OUT_RATE;
-    if (cap->in_channels <= 0) cap->in_channels = MIX_OUT_CHANNELS;
+    if (cap->in_channels <= 0) cap->in_channels = MIC_CHANNELS;
 }
 
 static void *capture_reopen_thread(void *user)
@@ -1874,9 +1879,10 @@ static struct da_ring *relay_map_ring(int fd)
     struct da_ring *r;
 
     if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr) ||
-        hdr.magic != DA_RING_MAGIC || hdr.version != DA_RELAY_VERSION || !hdr.cap_frames)
+        hdr.magic != DA_RING_MAGIC || hdr.version != DA_RELAY_VERSION || !hdr.cap_frames ||
+        hdr.channels != (uint32_t)da_channels(da_layout_or_stereo(hdr.speakers)))
         return NULL;
-    r = mmap(NULL, da_ring_bytes(hdr.cap_frames), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    r = mmap(NULL, da_ring_bytes(hdr.cap_frames, hdr.channels), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     return r == MAP_FAILED ? NULL : r;
 }
 
@@ -1909,6 +1915,7 @@ static int relay_connect(const struct directaudio_stream *cfg)
     if (cfg->decay)      h.flags |= DA_HELLO_DECAY;
     if (da_watchdog)     h.flags |= DA_HELLO_WATCHDOG;
     if (da_mic_enabled)  h.flags |= DA_HELLO_MIC;
+    if (da_speakers != DA_STEREO) h.flags |= da_speakers << DA_HELLO_SPEAKERS_SHIFT;
     h.target_ms = cfg->target_ms;
     h.max_ms = cfg->max_ms;
     h.target_frames = cfg->target_buf_frames;
@@ -1965,8 +1972,9 @@ static int relay_connect(const struct directaudio_stream *cfg)
     else if (nfds > 1) close(fds[1]);
 
     g_relay.fd = fd;
-    DA_EVENT("relay: connected - out %d/%d frames burst %d buf %d (%d ms) ring target %d; mic %s",
-             g_relay.ack.rate, g_relay.ack.out_cap_frames, g_relay.ack.burst, g_relay.ack.buf_frames,
+    DA_EVENT("relay: connected - out %d/%d frames x %u channels (speakers 0x%x, endpoint 0x%x) burst %d buf %d (%d ms) ring target %d; mic %s",
+             g_relay.ack.rate, g_relay.ack.out_cap_frames, g_relay.out_ring->channels,
+             da_layout_or_stereo(g_relay.out_ring->speakers), da_speakers, g_relay.ack.burst, g_relay.ack.buf_frames,
              g_relay.ack.buf_frames * 1000 / (g_relay.ack.rate > 0 ? g_relay.ack.rate : MIX_OUT_RATE),
              g_relay.out_ring->target_frames,
              g_relay.in_ring ? "ring ready" :
@@ -1985,8 +1993,11 @@ out:
     return rc;
 }
 
-static struct da_ring *relay_out_ring(void)
+/* The helper has the last word on the layout: one older than this field makes a
+ * stereo ring whatever the endpoint was advertised as, and the voices fold to it. */
+static struct da_ring *relay_out_ring(uint32_t *speakers)
 {
+    if (g_relay.out_ring) *speakers = da_layout_or_stereo(g_relay.out_ring->speakers);
     return g_relay.out_ring;
 }
 
@@ -2027,7 +2038,8 @@ static void *relay_pump_thread(void *user)
 {
     struct directaudio_mixer *mx = user;
     struct da_ring *r = mx->ring;
-    float tmp[RELAY_CHUNK_FRAMES * MIX_OUT_CHANNELS];
+    float tmp[RELAY_CHUNK_FRAMES * DA_MAX_CHANNELS];
+    size_t frame = da_channels(mx->speakers);
     uint32_t cap = r->cap_frames;
 
     while (!__atomic_load_n(&mx->pump_quit, __ATOMIC_ACQUIRE) &&
@@ -2047,11 +2059,9 @@ static void *relay_pump_thread(void *user)
             uint32_t first = cap - slot < n ? cap - slot : n;
 
             mix_block(mx, tmp, (int32_t)n);
-            memcpy(&r->data[(size_t)slot * MIX_OUT_CHANNELS], tmp,
-                   (size_t)first * MIX_OUT_CHANNELS * sizeof(float));
+            memcpy(&r->data[slot * frame], tmp, first * frame * sizeof(float));
             if (n > first)
-                memcpy(r->data, tmp + (size_t)first * MIX_OUT_CHANNELS,
-                       (size_t)(n - first) * MIX_OUT_CHANNELS * sizeof(float));
+                memcpy(r->data, tmp + first * frame, (n - first) * frame * sizeof(float));
             widx += n;
             __atomic_store_n(&r->widx, widx, __ATOMIC_RELEASE);
             avail = widx - __atomic_load_n(&r->ridx, __ATOMIC_ACQUIRE);
@@ -2140,6 +2150,13 @@ static void read_global_config_from_env(void)
         const char *e = getenv("BANNER_AUDIO_DIRECT_MIC");
         if (e && *e) da_mic_enabled = atoi(e) != 0;
     }
+#ifdef DA_RELAY
+    {
+        const char *e = getenv("BANNER_AUDIO_DIRECT_SPEAKERS");
+        uint32_t speakers = e ? da_layout_or_stereo(strtoul(e, NULL, 0)) : DA_STEREO;
+        if (da_channels(speakers) <= 8) da_speakers = speakers;
+    }
+#endif
     {
         /* The live-config mailbox: a file the host app rewrites in-game. Read it
          * once now so an existing file's values apply from the very first open;
@@ -2327,7 +2344,7 @@ static NTSTATUS unix_create_stream(void *args)
         return STATUS_SUCCESS;
     }
     pthread_mutex_init(&stream->lock, NULL);
-    for (i = 0; i < 8; i++) stream->vols[i] = 1.0f;
+    for (i = 0; i < ARRAYSIZE(stream->vols); i++) stream->vols[i] = 1.0f;
 
     stream->fmt = clone_format(params->fmt);
     if (!stream->fmt)
@@ -2366,8 +2383,9 @@ static NTSTATUS unix_create_stream(void *args)
         stream->is_float = stream->fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
             (stream->fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
              IsEqualGUID(&fex->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
-        if (stream->fmt->wBitsPerSample != 8 && stream->fmt->wBitsPerSample != 16 &&
-            stream->fmt->wBitsPerSample != 24 && stream->fmt->wBitsPerSample != 32)
+        if (stream->fmt->nChannels < 1 || stream->fmt->nChannels > 8 ||
+            (stream->fmt->wBitsPerSample != 8 && stream->fmt->wBitsPerSample != 16 &&
+             stream->fmt->wBitsPerSample != 24 && stream->fmt->wBitsPerSample != 32))
         {
             params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
             goto end;
@@ -2523,14 +2541,15 @@ static DWORD get_channel_mask(unsigned int channels)
 static NTSTATUS unix_get_mix_format(void *args)
 {
     struct get_mix_format_params *params = args;
+    uint32_t speakers = params->flow == eRender ? da_speakers : DA_STEREO;
 
     /* AAudio has no NDK device enumeration before API 34; advertise a standard
      * AAudio-friendly shared mix format. mmdevapi resamples the guest to this. */
     params->fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    params->fmt->Format.nChannels = 2;
+    params->fmt->Format.nChannels = da_channels(speakers);
     params->fmt->Format.nSamplesPerSec = 48000;
     params->fmt->Format.wBitsPerSample = 32;
-    params->fmt->dwChannelMask = get_channel_mask(2);
+    params->fmt->dwChannelMask = speakers;
     params->fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
     params->fmt->Format.nBlockAlign = params->fmt->Format.wBitsPerSample *
@@ -2540,7 +2559,7 @@ static NTSTATUS unix_get_mix_format(void *args)
     params->fmt->Samples.wValidBitsPerSample = params->fmt->Format.wBitsPerSample;
     params->fmt->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
 
-    TRACE("get_mix_format: flow=%d -> 48000/32f/2ch\n", params->flow);
+    TRACE("get_mix_format: flow=%d -> 48000/32f/%uch\n", params->flow, params->fmt->Format.nChannels);
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -2588,7 +2607,8 @@ static NTSTATUS unix_is_format_supported(void *args)
          * nothing: the caller falls back to shared, which is what it was getting.
          * winealsa answers this the same narrow way. */
         params->result = (aafmt != AAUDIO_FORMAT_UNSPECIFIED &&
-                          fmt->nChannels <= MIX_OUT_CHANNELS &&
+                          (fmt->nChannels <= 2 ||
+                           (params->flow == eRender && !(format_speakers(fmt) & ~da_speakers))) &&
                           fmt->nSamplesPerSec == MIX_OUT_RATE)
                          ? S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
@@ -3215,7 +3235,7 @@ static NTSTATUS unix_get_prop_value(void *args)
         params->prop->pid == 3)
     {
         params->value->vt = VT_UI4;
-        params->value->ulVal = KSAUDIO_SPEAKER_STEREO; /* our AAudio endpoint is stereo */
+        params->value->ulVal = da_speakers;
         params->result = S_OK;
         return STATUS_SUCCESS;
     }
@@ -3257,7 +3277,7 @@ static NTSTATUS unix_set_volumes(void *args)
     UINT32 i;
 
     pthread_mutex_lock(&stream->lock);
-    for (i = 0; i < stream->fmt->nChannels && i < 8; i++)
+    for (i = 0; i < stream->fmt->nChannels && i < ARRAYSIZE(stream->vols); i++)
     {
         stream->vols[i] = params->master_volume *
             params->session_volumes[i] * params->volumes[i];

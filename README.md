@@ -196,6 +196,7 @@ attach:
 | `BANNER_AUDIO_DIRECT_EXCLUSIVE` | `1` request an EXCLUSIVE AAudio stream · `0` SHARED *(default)* |
 | `BANNER_AUDIO_DIRECT_WATCHDOG` | `1` dead-callback watchdog *(default)* · `0` off |
 | `BANNER_AUDIO_DIRECT_MIC` | `1` expose a microphone (AAudio `INPUT`) capture endpoint · `0` no capture endpoint *(default)* |
+| `BANNER_AUDIO_DIRECT_SPEAKERS` | relay build only: the speaker mask games are offered, `63` = 5.1, `1599` = 7.1 · unset = stereo *(default)*. See [`docs/linux-relay/INSTALL.md`](docs/linux-relay/INSTALL.md) |
 | `BANNER_AUDIO_DIRECT_STALL_MS` | callback silence before a rebuild *(default 1000)* |
 | `BANNER_AUDIO_DIRECT_DECAY_QUIET_MS` | calm required before a step down *(default 10000)* |
 | `BANNER_AUDIO_DIRECT_DECAY_PUNISH_MS` | window in which an underrun blames the last step *(default 5000)* |

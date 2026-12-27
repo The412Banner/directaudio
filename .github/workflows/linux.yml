@@ -91,7 +91,7 @@ jobs:
         run: |
           set -e
           mkdir -p wine/dlls/winedirectaudio.drv
-          cp -v driver/directaudio.c driver/da_relay_proto.h driver/da_aaudio_compat.h wine/dlls/winedirectaudio.drv/
+          cp -v driver/directaudio.c driver/da_relay_proto.h driver/da_aaudio_compat.h driver/da_layout.h wine/dlls/winedirectaudio.drv/
           cp -v driver/Makefile.relay.in wine/dlls/winedirectaudio.drv/Makefile.in
           if [ -n "${{ matrix.extradefs }}" ]; then
             sed -i 's|^EXTRADEFS = -DDA_RELAY$|EXTRADEFS = -DDA_RELAY ${{ matrix.extradefs }}|' wine/dlls/winedirectaudio.drv/Makefile.in
@@ -307,6 +307,7 @@ jobs:
           # One binary for every device: API 28 is the driver's floor, and a
           # 16 KB max-page-size executable loads on 4 KB and 16 KB kernels alike.
           "$TC/aarch64-linux-android28-clang" -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+            -D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__ -Werror=unguarded-availability \
             -fPIE -pie -Wl,-z,max-page-size=16384 -Wl,-z,now \
             directaudio-relay.c -o "$OUT/directaudio-relay" -laaudio -llog -pthread
           "$TC/llvm-strip" --strip-all "$OUT/directaudio-relay"

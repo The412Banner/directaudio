@@ -164,6 +164,34 @@ its own mic switch. The log shows `mic enabled=0` / `mic enabled=1` at start and
 every change. (From DroidDeck, [#1506](https://github.com/Droid-Deck/DroidDeck/pull/1506)
 by Kurt Himebauch.)
 
+## Surround sound (`--speakers-control`, `BANNER_AUDIO_DIRECT_SPEAKERS`)
+
+```
+directaudio-relay --socket <path> --speakers-control <file>
+BANNER_AUDIO_DIRECT_SPEAKERS=<speaker mask>          # in the game's environment
+```
+
+Both optional; without them every game is stereo, as before. Speakers are named by one bit mask
+from end to end: Windows' `dwChannelMask`, which is also AAudio's channel mask. `3` is stereo,
+`63` is 5.1 and `1599` is 7.1.
+
+- **The game** is told what `BANNER_AUDIO_DIRECT_SPEAKERS` says when it starts: its endpoint's
+  mix format, its physical speakers, and the layout of its ring. That never changes while the
+  game runs, since games size their own output from it once.
+- **The device stream** follows the file, a decimal mask that the host app keeps at what Android
+  renders on the current output (`Spatializer.canBeSpatialized` answers that, for example). The
+  helper reads it every 100 ms. No file, or anything that is not a mask, means stereo.
+- **When they differ** the helper folds once, at the very end: ITU -3 dB for what a stereo output
+  has no speaker for, and the soft-knee limiter after the fold.
+
+A game's stream opens in stereo, and is reopened with the file's speakers when the game first
+plays something that stereo cannot place. A game that only fills the front pair therefore keeps
+the stereo low-latency stream however many channels it opened. If Android refuses the speakers
+asked for (they need Android 12L), the helper logs it and folds to stereo.
+
+Mixing versions is safe: an older helper answers a surround game with a stereo ring, and an older
+driver is served one.
+
 ## Telling the driver where the helper is
 
 ```
