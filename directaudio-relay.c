@@ -393,7 +393,6 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
         int32_t burst = AAudioStream_getFramesPerBurst(aq);
         int32_t cur = AAudioStream_getBufferSizeInFrames(aq);
 
-        __atomic_store_n(&r->hw_buf_frames, cur, __ATOMIC_RELAXED);    /* over what the stream before this one left */
         if (xruns > o->last_xrun)
         {
             int32_t capf = AAudioStream_getBufferCapacityInFrames(aq);
@@ -416,7 +415,6 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
             else RLOG("[%d] grow: buf %d -> %d frames (xruns %d)", c->pid, cur, want, xruns);
             o->last_xrun = xruns;
             o->last_xrun_ns = now;
-            __atomic_store_n(&r->hw_buf_frames, AAudioStream_getBufferSizeInFrames(aq), __ATOMIC_RELAXED);
         }
         else if (c->decay && burst > 0)
         {
@@ -434,11 +432,12 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
                 {
                     AAudioStream_setBufferSizeInFrames(aq, want);
                     o->last_decay_ns = now;
-                    __atomic_store_n(&r->hw_buf_frames, AAudioStream_getBufferSizeInFrames(aq), __ATOMIC_RELAXED);
                     RLOG("[%d] decay: buf %d -> %d frames (floor %d)", c->pid, cur, want, floor);
                 }
             }
         }
+        if (aq == __atomic_load_n(&c->aq, __ATOMIC_SEQ_CST))
+            __atomic_store_n(&r->hw_buf_frames, AAudioStream_getBufferSizeInFrames(aq), __ATOMIC_RELAXED);
     }
 
     if (g_verbose && !(c->cb_count % 1000))
@@ -545,7 +544,7 @@ static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, AAudio
     o->decay_backoff = 1;
     o->last_xrun_ns = now_ns();
     o->last_decay_ns = 0;
-    __atomic_store_n(&c->out->hw_buf_frames, o->base_buf_frames, __ATOMIC_RELAXED);
+    if (!c->aq) __atomic_store_n(&c->out->hw_buf_frames, o->base_buf_frames, __ATOMIC_RELAXED);
 
     REVENT("[%d] %sopen: buffer %d frames (%d ms) burst %d cap %d perf %d sharing req=%d got=%d"
            " ring target %d - device adds its own output latency",
@@ -598,6 +597,7 @@ static void *reopen_thread(void *user)
             pthread_mutex_lock(&c->lock);
             old = c->aq;
             __atomic_store_n(&c->aq, neu, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&c->out->hw_buf_frames, AAudioStream_getBufferSizeInFrames(neu), __ATOMIC_RELAXED);
             pthread_mutex_unlock(&c->lock);
         }
         else REVENT("[%d] reopen failed; keeping old stream", c->pid);
