@@ -621,6 +621,7 @@ static AAudioStream *play_from(struct client *c, struct output *o)
     c->playing = o;
     __atomic_store_n(&c->aq, o->aq, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&c->lock);
+    if (__atomic_load_n(&o->lost, __ATOMIC_SEQ_CST)) wake_reopen(c, "stream lost before it played");
     return old;
 }
 
