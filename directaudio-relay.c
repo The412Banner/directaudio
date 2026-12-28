@@ -155,6 +155,8 @@ struct output
     int32_t last_xrun, base_buf_frames, decay_floor;
     uint64_t last_xrun_ns, last_decay_ns;
     unsigned int decay_backoff;
+    int32_t burst, ring_floor;    /* what the queue is to be once this one plays */
+    int other_layout, ran_dry;
 };
 
 /* ---- a client = one game process --------------------------------------- */
@@ -369,23 +371,7 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
      * on top of it. */
     if (short_read)
         __atomic_add_fetch(&r->underruns, 1, __ATOMIC_RELAXED);
-    if (short_read || starving)
-    {
-        if (c->adaptive)
-        {
-            int32_t burst = AAudioStream_getFramesPerBurst(aq);
-            int32_t cur = __atomic_load_n(&r->target_frames, __ATOMIC_RELAXED);
-            int32_t want = cur + (burst > 0 ? burst : numFrames);
-
-            if (want > c->ring_max_target) want = c->ring_max_target;
-            if (want > cur)
-            {
-                __atomic_store_n(&r->target_frames, want, __ATOMIC_RELEASE);
-                RLOG("[%d] ring grow: target %d -> %d frames (short by %u)", c->pid, cur, want,
-                     frames - n);
-            }
-        }
-    }
+    if ((short_read || starving) && c->adaptive) o->ran_dry = 1;
 
     if (c->adaptive)
     {
@@ -436,11 +422,26 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
                 }
             }
         }
-        /* A reopen swaps the streams under the lock: the next callback reports if this one cannot have it. */
+        /* The ring is the playing stream's. A callback that cannot have the lock leaves this to the next one. */
         if (!pthread_mutex_trylock(&c->lock))
         {
             if (aq == c->aq)
+            {
+                if (o->ran_dry)
+                {
+                    int32_t target = __atomic_load_n(&r->target_frames, __ATOMIC_RELAXED);
+                    int32_t want = target + (burst > 0 ? burst : numFrames);
+
+                    if (want > c->ring_max_target) want = c->ring_max_target;
+                    if (want > target)
+                    {
+                        __atomic_store_n(&r->target_frames, want, __ATOMIC_RELEASE);
+                        RLOG("[%d] ring grow: target %d -> %d frames", c->pid, target, want);
+                    }
+                    o->ran_dry = 0;
+                }
                 __atomic_store_n(&r->hw_buf_frames, AAudioStream_getBufferSizeInFrames(aq), __ATOMIC_RELAXED);
+            }
             pthread_mutex_unlock(&c->lock);
         }
     }
@@ -475,9 +476,17 @@ static void apply_runtime_overrides(struct client *c)
     else if (g_rt_perf == 2) c->perf = AAUDIO_PERFORMANCE_MODE_POWER_SAVING;
 }
 
+/* The ring keeps what it has grown to, except from one layout to another: Android spatializes in longer bursts. */
+static int32_t ring_target(struct client *c, struct output *o)
+{
+    int32_t target = __atomic_load_n(&c->out->target_frames, __ATOMIC_ACQUIRE);
+
+    return o->other_layout || target < o->ring_floor ? o->ring_floor : target;
+}
+
 /* Port of mixer_open_stream: 48 kHz / float, buffer from the ms or frame form
  * rounded up to a burst, capacity from the ceiling. */
-static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, AAudioStream **out)
+static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, struct output **out)
 {
     struct output *o = &c->outputs[c->aq && c->aq == c->outputs[0].aq];    /* the one that is not playing */
     AAudioStreamBuilder *builder = NULL;
@@ -529,17 +538,6 @@ static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, AAudio
         if (want > capf) want = capf;
         if (want > 0) AAudioStream_setBufferSizeInFrames(aq, want);
 
-        o->last_xrun = AAudioStream_getXRunCount(aq);
-        o->base_buf_frames = AAudioStream_getBufferSizeInFrames(aq);
-        o->decay_floor = 0;
-        o->decay_backoff = 1;
-        o->last_xrun_ns = now_ns();
-        o->last_decay_ns = 0;
-
-        /* Until this one runs, the queue stays as the stream it replaces needs it. */
-        r = AAudioStream_requestStart(aq);
-        if (r != AAUDIO_OK) { AAudioStream_close(aq); return r; }
-
         if (burst <= 0) burst = 192;
         c->ring_max_target = DA_RING_MAX_TARGET_MS * DA_RING_RATE / 1000;
         if (c->ring_max_target > (int32_t)c->out_cap) c->ring_max_target = (int32_t)c->out_cap;
@@ -548,29 +546,38 @@ static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, AAudio
 
             if (floor < DA_RING_MIN_TARGET_MS * DA_RING_RATE / 1000) floor = DA_RING_MIN_TARGET_MS * DA_RING_RATE / 1000;
             if (floor > c->ring_max_target) floor = c->ring_max_target;
-            /* Android spatializes in longer bursts: a queue sized for one kind of stream is wrong for the other. */
-            if (__atomic_load_n(&c->out->target_frames, __ATOMIC_ACQUIRE) < floor || (c->asked && speakers != c->asked))
-                __atomic_store_n(&c->out->target_frames, floor, __ATOMIC_RELEASE);
+            o->ring_floor = floor;
         }
-        __atomic_store_n(&c->out->hw_burst, burst, __ATOMIC_RELAXED);
+        o->burst = burst;
     }
-    if (!c->aq) __atomic_store_n(&c->out->hw_buf_frames, o->base_buf_frames, __ATOMIC_RELAXED);
+    o->other_layout = c->asked && speakers != c->asked;
+    o->ran_dry = 0;
+    o->last_xrun = AAudioStream_getXRunCount(aq);
+    o->base_buf_frames = AAudioStream_getBufferSizeInFrames(aq);
+    o->decay_floor = 0;
+    o->decay_backoff = 1;
+    o->last_xrun_ns = now_ns();
+    o->last_decay_ns = 0;
 
     REVENT("[%d] %sopen: buffer %d frames (%d ms) burst %d cap %d perf %d sharing req=%d got=%d"
            " ring target %d - device adds its own output latency",
            c->pid, speakers == DA_STEREO ? "" : "surround ", o->base_buf_frames, o->base_buf_frames * 1000 / DA_RING_RATE,
            AAudioStream_getFramesPerBurst(aq), AAudioStream_getBufferCapacityInFrames(aq),
            AAudioStream_getPerformanceMode(aq), c->share, AAudioStream_getSharingMode(aq),
-           c->out->target_frames);
+           ring_target(c, o));
+
+    r = AAudioStream_requestStart(aq);
+    if (r != AAUDIO_OK) { AAudioStream_close(aq); return r; }
 
     __atomic_store_n(&c->last_cb_ns, now_ns(), __ATOMIC_SEQ_CST);
     c->wd_last_tick_ns = 0;
     __atomic_store_n(&c->out->state, DA_RING_PLAYING, __ATOMIC_RELEASE);
-    *out = o->aq = aq;
+    o->aq = aq;
+    *out = o;
     return AAUDIO_OK;
 }
 
-static aaudio_result_t open_output(struct client *c, AAudioStream **out)
+static aaudio_result_t open_output(struct client *c, struct output **out)
 {
     uint32_t speakers = wanted_speakers(c);
     aaudio_result_t r = open_speakers(c, speakers, out);
@@ -585,6 +592,22 @@ static aaudio_result_t open_output(struct client *c, AAudioStream **out)
     return r;
 }
 
+/* Returns the stream that played until now. The ring's target changes with the stream, so nothing sizes it for the other
+ * one. */
+static AAudioStream *play_from(struct client *c, struct output *o)
+{
+    AAudioStream *old;
+
+    pthread_mutex_lock(&c->lock);
+    old = c->aq;
+    __atomic_store_n(&c->out->target_frames, ring_target(c, o), __ATOMIC_RELEASE);
+    __atomic_store_n(&c->out->hw_burst, o->burst, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->out->hw_buf_frames, AAudioStream_getBufferSizeInFrames(o->aq), __ATOMIC_RELAXED);
+    __atomic_store_n(&c->aq, o->aq, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&c->lock);
+    return old;
+}
+
 enum { REOPEN_IDLE, REOPEN_WORKING, REOPEN_AGAIN };
 
 static void *reopen_thread(void *user)
@@ -593,20 +616,14 @@ static void *reopen_thread(void *user)
 
     for (;;)
     {
-        AAudioStream *old = NULL, *neu = NULL;
+        AAudioStream *old = NULL;
+        struct output *neu;
         int working = REOPEN_WORKING;
 
         __atomic_store_n(&c->reopen, REOPEN_WORKING, __ATOMIC_SEQ_CST);
         if (c->dead) break;
 
-        if (open_output(c, &neu) == AAUDIO_OK)
-        {
-            pthread_mutex_lock(&c->lock);
-            old = c->aq;
-            __atomic_store_n(&c->aq, neu, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&c->out->hw_buf_frames, AAudioStream_getBufferSizeInFrames(neu), __ATOMIC_RELAXED);
-            pthread_mutex_unlock(&c->lock);
-        }
+        if (open_output(c, &neu) == AAUDIO_OK) old = play_from(c, neu);
         else REVENT("[%d] reopen failed; keeping old stream", c->pid);
 
         if (old)
@@ -1334,7 +1351,8 @@ static void *client_thread(void *user)
     struct client *c = user;
     struct da_hello h;
     struct da_ack ack;
-    AAudioStream *aq = NULL;
+    AAudioStream *aq;
+    struct output *first;
     int fds[2] = { -1, -1 }, nfds = 0;
     aaudio_result_t r;
 
@@ -1400,19 +1418,20 @@ static void *client_thread(void *user)
         ack.status = AAUDIO_ERROR_NO_MEMORY;
         goto reply;
     }
-    r = open_output(c, &aq);
+    r = open_output(c, &first);
     if (r != AAUDIO_OK)
     {
         REVENT("[%d] output open failed: %d", c->pid, r);
         ack.status = r;
         goto reply;
     }
+    aq = first->aq;
     ack.rate = AAudioStream_getSampleRate(aq);
     ack.burst = AAudioStream_getFramesPerBurst(aq);
     ack.buf_frames = AAudioStream_getBufferSizeInFrames(aq);
     ack.out_cap_frames = (int32_t)c->out_cap;
     /* Last: from here the housekeeping thread may replace the stream. */
-    __atomic_store_n(&c->aq, aq, __ATOMIC_SEQ_CST);
+    play_from(c, first);
     fds[nfds++] = c->out_fd;
 
     /* capture ring + input stream, only when asked. A mic that will not open
