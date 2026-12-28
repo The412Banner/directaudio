@@ -173,7 +173,7 @@ struct client
     uint64_t last_cb_ns, last_xrun_ns, last_decay_ns, wd_last_tick_ns;
     int32_t base_buf_frames, decay_floor;
     unsigned int decay_backoff, cb_count, wd_last_cb;
-    int reopen_running, reopen_redo;
+    int reopen;
     int32_t ring_max_target;      /* ceiling for the ring's own adaptive step */
     int consuming;
     int primed;
@@ -566,6 +566,8 @@ static aaudio_result_t open_output(struct client *c, AAudioStream **out)
     return r;
 }
 
+enum { REOPEN_IDLE, REOPEN_WORKING, REOPEN_AGAIN };
+
 static void *reopen_thread(void *user)
 {
     struct client *c = user;
@@ -573,9 +575,9 @@ static void *reopen_thread(void *user)
     for (;;)
     {
         AAudioStream *old = NULL, *neu = NULL;
-        int expected = 0;
+        int working = REOPEN_WORKING;
 
-        __atomic_store_n(&c->reopen_redo, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&c->reopen, REOPEN_WORKING, __ATOMIC_SEQ_CST);
         if (c->dead) break;
 
         if (open_output(c, &neu) == AAUDIO_OK)
@@ -597,28 +599,24 @@ static void *reopen_thread(void *user)
             RLOG("[%d] reopened output", c->pid);
         }
 
-        if (__atomic_load_n(&c->reopen_redo, __ATOMIC_SEQ_CST)) { usleep(20000); continue; }
-        __atomic_store_n(&c->reopen_running, 0, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&c->reopen_redo, __ATOMIC_SEQ_CST)) break;
-        if (!__atomic_compare_exchange_n(&c->reopen_running, &expected, 1, 0,
-                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            break;
+        /* The teardown waits for this and then frees c. */
+        if (__atomic_compare_exchange_n(&c->reopen, &working, REOPEN_IDLE, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return NULL;
+        usleep(20000);
     }
+    __atomic_store_n(&c->reopen, REOPEN_IDLE, __ATOMIC_SEQ_CST);
     return NULL;
 }
 
 static void request_reopen(struct client *c, const char *why)
 {
-    int expected = 0;
-
-    __atomic_store_n(&c->reopen_redo, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_compare_exchange_n(&c->reopen_running, &expected, 1, 0,
-                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    if (__atomic_exchange_n(&c->reopen, REOPEN_AGAIN, __ATOMIC_SEQ_CST) == REOPEN_IDLE)
     {
         pthread_t th;
         REVENT("[%d] reopen: %s", c->pid, why);
         if (pthread_create(&th, NULL, reopen_thread, c))
-            __atomic_store_n(&c->reopen_running, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&c->reopen, REOPEN_IDLE, __ATOMIC_SEQ_CST);
         else
             pthread_detach(th);
     }
@@ -1273,6 +1271,11 @@ static int send_ack(int sock, const struct da_ack *ack, const int *fds, int nfds
     return sendmsg(sock, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(*ack) ? 0 : -1;
 }
 
+static void await_reopen(struct client *c)
+{
+    while (__atomic_load_n(&c->reopen, __ATOMIC_SEQ_CST) != REOPEN_IDLE) usleep(10000);
+}
+
 static void client_teardown(struct client *c)
 {
     AAudioStream *aq;
@@ -1292,13 +1295,13 @@ static void client_teardown(struct client *c)
     mic_stop(c);
 
     /* Let any in-flight reopen worker finish with the stream it is holding. */
-    while (__atomic_load_n(&c->reopen_running, __ATOMIC_SEQ_CST))
-        usleep(10000);
+    await_reopen(c);
 
     pthread_mutex_lock(&c->lock);
     aq = c->aq; c->aq = NULL;
     pthread_mutex_unlock(&c->lock);
     if (aq) { AAudioStream_requestStop(aq); AAudioStream_close(aq); }
+    await_reopen(c);    /* an error on the way out asks for another one */
 
     REVENT("[%d] gone (%s): cb=%u ring underruns=%u", c->pid, c->name, c->cb_count,
            c->out ? c->out->underruns : 0u);
@@ -1455,7 +1458,7 @@ static void follow_speakers(void)
     pthread_mutex_lock(&g_clients_lock);
     for (c = g_clients; c; c = c->next)
         if (!c->dead && __atomic_load_n(&c->aq, __ATOMIC_SEQ_CST) && wanted_speakers(c) != __atomic_load_n(&c->asked, __ATOMIC_SEQ_CST) &&
-            !__atomic_load_n(&c->reopen_running, __ATOMIC_SEQ_CST) && now >= __atomic_load_n(&c->layout_retry_ns, __ATOMIC_SEQ_CST))
+            __atomic_load_n(&c->reopen, __ATOMIC_SEQ_CST) == REOPEN_IDLE && now >= __atomic_load_n(&c->layout_retry_ns, __ATOMIC_SEQ_CST))
             request_reopen(c, wanted_speakers(c) == DA_STEREO ? "stereo" : "surround");
     pthread_mutex_unlock(&g_clients_lock);
 }
