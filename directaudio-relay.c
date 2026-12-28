@@ -306,9 +306,17 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
     uint32_t speakers = da_speakers_of(aq), channels = (uint32_t)da_channels(speakers);
     uint32_t ridx, avail, n = 0;
     int fade_in = 0, short_read = 0, starving = 0;
+    int playing = !live || aq == live;
     uint64_t now;
 
-    if ((live && aq != live) || __atomic_exchange_n(&c->consuming, 1, __ATOMIC_ACQUIRE))
+    if (playing) playing = !__atomic_exchange_n(&c->consuming, 1, __ATOMIC_SEQ_CST);
+    /* Another stream may have replaced this one since, and played: what is queued is that one's. */
+    if (playing && (live = __atomic_load_n(&c->aq, __ATOMIC_SEQ_CST)) && aq != live)
+    {
+        __atomic_store_n(&c->consuming, 0, __ATOMIC_RELEASE);
+        playing = 0;
+    }
+    if (!playing)
     {
         memset(out, 0, (size_t)frames * channels * sizeof(float));
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
