@@ -576,6 +576,7 @@ static void *reopen_thread(void *user)
     {
         AAudioStream *old = NULL, *neu = NULL;
         int working = REOPEN_WORKING;
+        int32_t xruns;
 
         __atomic_store_n(&c->reopen, REOPEN_WORKING, __ATOMIC_SEQ_CST);
         if (c->dead) break;
@@ -593,8 +594,10 @@ static void *reopen_thread(void *user)
         {
             AAudioStream_requestStop(old);
             AAudioStream_close(old);
-            /* Its last callbacks may have counted an underrun and grown a buffer that is gone now. */
-            c->last_xrun = AAudioStream_getXRunCount(neu);
+            /* Its last callbacks may have counted an underrun and grown a buffer that is gone now. The new
+             * stream's own callbacks run already, so an underrun they have yet to see stays theirs to find. */
+            xruns = AAudioStream_getXRunCount(neu);
+            if (c->last_xrun > xruns) c->last_xrun = xruns;
             __atomic_store_n(&c->out->hw_buf_frames, AAudioStream_getBufferSizeInFrames(neu), __ATOMIC_RELAXED);
             RLOG("[%d] reopened output", c->pid);
         }
