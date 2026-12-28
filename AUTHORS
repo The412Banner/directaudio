@@ -44,3 +44,8 @@ Contributions:
         helper --mic-control session mic switch
         (Droid-Deck/DroidDeck#1506). Carried into this repo in
         directaudio-linux-v1.2.0.
+
+    Daniel (@daniel-h-0)  —  2026-12-28
+        Relay build: speaker layouts beyond stereo, from the game's
+        dwChannelMask to the AAudio stream (da_layout.h,
+        BANNER_AUDIO_DIRECT_SPEAKERS, --speakers-control).

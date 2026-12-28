@@ -176,7 +176,7 @@ static int connect_relay(struct userdata *u) {
         pa_log("directaudio-sink: the relay refused (status %d)", ack.status);
         goto fail;
     }
-    u->ring_bytes = da_ring_bytes((uint32_t) ack.out_cap_frames);
+    u->ring_bytes = da_ring_bytes((uint32_t) ack.out_cap_frames, DA_RING_CHANNELS);
     u->ring = mmap(NULL, u->ring_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
     close(fds[0]);
     if (u->ring == MAP_FAILED) {
