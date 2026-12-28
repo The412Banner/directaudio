@@ -43,6 +43,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -185,6 +186,7 @@ struct client
     struct da_remix remix;        /* ring -> stream, owned by whoever holds `consuming` */
     int surround;                 /* heard some */
     uint32_t asked;               /* speakers the stream was last opened for */
+    uint64_t layout_retry_ns;     /* not before this, after one that would not open */
 
     /* capture: this game's ring, fed by the shared microphone (see g_mic) */
     int in_fd;
@@ -559,7 +561,8 @@ static aaudio_result_t open_output(struct client *c, AAudioStream **out)
         REVENT("[%d] no surround output on this route (%d); folding to stereo", c->pid, r);
         r = open_speakers(c, DA_STEREO, out);
     }
-    __atomic_store_n(&c->asked, speakers, __ATOMIC_SEQ_CST);
+    if (r == AAUDIO_OK) __atomic_store_n(&c->asked, speakers, __ATOMIC_SEQ_CST);
+    else __atomic_store_n(&c->layout_retry_ns, now_ns() + DA_LAYOUT_RETRY_NS, __ATOMIC_SEQ_CST);
     return r;
 }
 
@@ -1437,41 +1440,45 @@ reply:
 
 static void speakers_control_update(void)
 {
-    uint32_t speakers;
+    uint32_t speakers = da_read_speakers(g_speakers_control);
+
+    if (speakers == __atomic_load_n(&g_speakers, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&g_speakers, speakers, __ATOMIC_RELEASE);
+    REVENT("speakers on this route: 0x%x", speakers);
+}
+
+static void follow_speakers(void)
+{
+    uint64_t now = now_ns();
     struct client *c;
 
-    if (g_speakers_control)
-    {
-        speakers = da_read_speakers(g_speakers_control);
-        if (speakers != __atomic_load_n(&g_speakers, __ATOMIC_ACQUIRE))
-        {
-            __atomic_store_n(&g_speakers, speakers, __ATOMIC_RELEASE);
-            REVENT("speakers on this route: 0x%x", speakers);
-        }
-    }
     pthread_mutex_lock(&g_clients_lock);
     for (c = g_clients; c; c = c->next)
         if (!c->dead && __atomic_load_n(&c->aq, __ATOMIC_SEQ_CST) && wanted_speakers(c) != __atomic_load_n(&c->asked, __ATOMIC_SEQ_CST) &&
-            !__atomic_load_n(&c->reopen_running, __ATOMIC_SEQ_CST))
+            !__atomic_load_n(&c->reopen_running, __ATOMIC_SEQ_CST) && now >= __atomic_load_n(&c->layout_retry_ns, __ATOMIC_SEQ_CST))
             request_reopen(c, wanted_speakers(c) == DA_STEREO ? "stereo" : "surround");
     pthread_mutex_unlock(&g_clients_lock);
 }
 
 /* ---- housekeeping: watchdog tick + mailbox watch, once a second ------------- */
-static void *housekeeping_thread(void *unused)
+static void *housekeeping_thread(void *speakers_watch)
 {
-    struct timespec iv = { 0, 100000000 };
+    struct pollfd speakers = { (int)(intptr_t)speakers_watch, POLLIN, 0 };
     unsigned tick = 0;
 
-    (void)unused;
     for (;;)
     {
         struct client *c;
         int reload = 0;
 
-        nanosleep(&iv, NULL);
+        /* Sleeps out its time, or until the speakers file is written; without a watch the fd is -1. */
+        if (poll(&speakers, 1, 100) > 0)
+        {
+            da_clear_watch(speakers.fd);
+            speakers_control_update();
+        }
         mic_control_update();
-        speakers_control_update();
+        follow_speakers();
         if (++tick % 10) continue;
 
         if (g_rt_path[0])
@@ -1512,7 +1519,7 @@ int main(int argc, char **argv)
     const char *path = NULL, *fifo_path = NULL;
     struct sockaddr_un addr;
     pthread_t th;
-    int srv, i;
+    int srv, i, speakers_watch;
 
     for (i = 1; i < argc; i++)
     {
@@ -1549,7 +1556,10 @@ int main(int argc, char **argv)
 
     mic_control_update();
     REVENT("mic enabled=%d", __atomic_load_n(&g_mic_enabled, __ATOMIC_ACQUIRE));
-    if (pthread_create(&th, NULL, housekeeping_thread, NULL) == 0) pthread_detach(th);
+    speakers_watch = da_watch_speakers(g_speakers_control);
+    if (g_speakers_control && speakers_watch < 0) REVENT("the speakers stay as they are now: %d", errno);
+    speakers_control_update();
+    if (pthread_create(&th, NULL, housekeeping_thread, (void *)(intptr_t)speakers_watch) == 0) pthread_detach(th);
     if (fifo_path && fifo_setup(fifo_path) != 0)
         REVENT("mic-fifo: disabled");
     REVENT("listening on %s (protocol v%d, pid %d)", path, DA_RELAY_VERSION, (int)getpid());

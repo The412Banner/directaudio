@@ -180,14 +180,16 @@ from end to end: Windows' `dwChannelMask`, which is also AAudio's channel mask. 
   game runs, since games size their own output from it once.
 - **The device stream** follows the file, a decimal mask that the host app keeps at what Android
   renders on the current output (`Spatializer.canBeSpatialized` answers that, for example). The
-  helper reads it every 100 ms. No file, or anything that is not a mask, means stereo.
+  helper watches its folder and reads it again when it is written; replace it with a rename. No file, or
+  anything that is not a mask, means stereo.
 - **When they differ** the helper folds once, at the very end: ITU -3 dB for what a stereo output
   has no speaker for, and the soft-knee limiter after the fold.
 
 A game's stream opens in stereo, and is reopened with the file's speakers when the game first
 plays something that stereo cannot place. A game that only fills the front pair therefore keeps
 the stereo low-latency stream however many channels it opened. If Android refuses the speakers
-asked for (they need Android 12L), the helper logs it and folds to stereo.
+asked for (they need Android 12L), the helper logs it and folds to stereo. If it opens nothing at all, the
+helper keeps the stream it has and tries again every two seconds.
 
 Mixing versions is safe: an older helper answers a surround game with a stereo ring, and an older
 driver is served one.
