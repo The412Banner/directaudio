@@ -436,8 +436,13 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user,
                 }
             }
         }
-        if (aq == __atomic_load_n(&c->aq, __ATOMIC_SEQ_CST))
-            __atomic_store_n(&r->hw_buf_frames, AAudioStream_getBufferSizeInFrames(aq), __ATOMIC_RELAXED);
+        /* A reopen swaps the streams under the lock: the next callback reports if this one cannot have it. */
+        if (!pthread_mutex_trylock(&c->lock))
+        {
+            if (aq == c->aq)
+                __atomic_store_n(&r->hw_buf_frames, AAudioStream_getBufferSizeInFrames(aq), __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&c->lock);
+        }
     }
 
     if (g_verbose && !(c->cb_count % 1000))
@@ -524,6 +529,17 @@ static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, AAudio
         if (want > capf) want = capf;
         if (want > 0) AAudioStream_setBufferSizeInFrames(aq, want);
 
+        o->last_xrun = AAudioStream_getXRunCount(aq);
+        o->base_buf_frames = AAudioStream_getBufferSizeInFrames(aq);
+        o->decay_floor = 0;
+        o->decay_backoff = 1;
+        o->last_xrun_ns = now_ns();
+        o->last_decay_ns = 0;
+
+        /* Until this one runs, the queue stays as the stream it replaces needs it. */
+        r = AAudioStream_requestStart(aq);
+        if (r != AAUDIO_OK) { AAudioStream_close(aq); return r; }
+
         if (burst <= 0) burst = 192;
         c->ring_max_target = DA_RING_MAX_TARGET_MS * DA_RING_RATE / 1000;
         if (c->ring_max_target > (int32_t)c->out_cap) c->ring_max_target = (int32_t)c->out_cap;
@@ -538,12 +554,6 @@ static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, AAudio
         }
         __atomic_store_n(&c->out->hw_burst, burst, __ATOMIC_RELAXED);
     }
-    o->last_xrun = AAudioStream_getXRunCount(aq);
-    o->base_buf_frames = AAudioStream_getBufferSizeInFrames(aq);
-    o->decay_floor = 0;
-    o->decay_backoff = 1;
-    o->last_xrun_ns = now_ns();
-    o->last_decay_ns = 0;
     if (!c->aq) __atomic_store_n(&c->out->hw_buf_frames, o->base_buf_frames, __ATOMIC_RELAXED);
 
     REVENT("[%d] %sopen: buffer %d frames (%d ms) burst %d cap %d perf %d sharing req=%d got=%d"
@@ -552,9 +562,6 @@ static aaudio_result_t open_speakers(struct client *c, uint32_t speakers, AAudio
            AAudioStream_getFramesPerBurst(aq), AAudioStream_getBufferCapacityInFrames(aq),
            AAudioStream_getPerformanceMode(aq), c->share, AAudioStream_getSharingMode(aq),
            c->out->target_frames);
-
-    r = AAudioStream_requestStart(aq);
-    if (r != AAUDIO_OK) { AAudioStream_close(aq); return r; }
 
     __atomic_store_n(&c->last_cb_ns, now_ns(), __ATOMIC_SEQ_CST);
     c->wd_last_tick_ns = 0;
